@@ -96,11 +96,16 @@ public class LitematicaPrinterModule extends Module {
     // Button 1 = the module keybind (also rebindable in the Meteor GUI,
     // top of this module screen): shows all features/preview only.
     // Button 2 = this key: starts/stops actual building.
+    // v0.2.27: do NOT rely on KeybindSetting's action event to toggle
+    // building. On 26/12 20:31 the user's photo of 0.2.26 showed the HUD
+    // still in "PREVIEW only (press B to build)" with 35/35 remaining and
+    // a valid next target - building never started. The key is now polled
+    // directly every tick (edge-detected in onTick), which cannot be
+    // swallowed by another keybind handler or a missed release event.
     private final Setting<Keybind> startBuildingKey = sgGeneral.add(new KeybindSetting.Builder()
         .name("start-building-key")
         .description("CUSTOMIZABLE build key - NOT fixed to B. Click this box then press any key/mouse button you want. Phim bat/dung xay: bam vao o nay roi bam phim muon dung, khong co dinh phim B.")
         .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_B))
-        .action(this::toggleBuilding)
         .build()
     );
 
@@ -184,6 +189,8 @@ public class LitematicaPrinterModule extends Module {
     private boolean routing;
     /** False = preview only (button 1); true = building (button 2). */
     private boolean building;
+    /** Previous tick's build-key state, for press edge detection. */
+    private boolean buildKeyWasPressed;
 
     public LitematicaPrinterModule() {
         super(MeteorLitematicaPrinterAddon.CATEGORY, "litematica-printer",
@@ -200,6 +207,9 @@ public class LitematicaPrinterModule extends Module {
         nextRouteScanTick = 0;
         routing = false;
         building = false;
+        // If the build key is already held (e.g. same key as the module
+        // keybind), that press must not immediately start building.
+        buildKeyWasPressed = startBuildingKey.get().isPressed();
         nextTarget = null;
         highlightBlocks = List.of();
         lastPlaceTick = -1000;
@@ -210,6 +220,7 @@ public class LitematicaPrinterModule extends Module {
     @Override
     public void onDeactivate() {
         building = false;
+        buildKeyWasPressed = false;
         stopRouting();
         routeTarget = null;
         nextTarget = null;
@@ -234,6 +245,17 @@ public class LitematicaPrinterModule extends Module {
 
         tick++;
         if (warnCooldown > 0) warnCooldown--;
+
+        // Button 2, polled directly (v0.2.27): one press toggles
+        // building, holding does not repeat. While a screen is open
+        // (e.g. rebinding this very key in the GUI) never toggle, but
+        // keep tracking the key so closing the screen with the key
+        // still held does not count as a fresh press.
+        boolean buildKeyPressed = startBuildingKey.get().isPressed();
+        if (mc.currentScreen == null && buildKeyPressed && !buildKeyWasPressed) {
+            toggleBuilding();
+        }
+        buildKeyWasPressed = buildKeyPressed;
 
         WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
         if (schematicWorld == null || !hasEnabledPlacement()) {
