@@ -26,6 +26,11 @@ import meteordevelopment.orbit.EventHandler;
 import net.minecraft.block.BlockState;
 import net.minecraft.item.Item;
 import net.minecraft.item.Items;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import net.minecraft.util.ActionResult;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
@@ -105,7 +110,7 @@ public class LitematicaPrinterModule extends Module {
     private final Setting<Boolean> autoRoute = sgGeneral.add(new BoolSetting.Builder()
         .name("auto-route")
         .description("Walk (normal movement keys relative to your facing, head does not turn, normal speed) toward the nearest unplaced schematic block when none is in reach.")
-        .defaultValue(true)
+        .defaultValue(false)
         .build()
     );
 
@@ -175,18 +180,48 @@ public class LitematicaPrinterModule extends Module {
             return;
         }
 
-        // User request: only start placing while Shift (sneak) is held.
-        if (!mc.player.isSneaking()) {
-            stopRouting();
-            debugTick(schematicWorld);
-            return;
-        }
-
         placeTick(schematicWorld);
 
         if (autoRoute.get() && collectCandidates(schematicWorld).isEmpty()) routeTick(schematicWorld);
         else stopRouting();
         debugTick(schematicWorld);
+    }
+
+    /**
+     * Places regardless of where the player looks, without turning the
+     * head/camera: sends a look packet toward the block, interacts, then
+     * restores the original look packet. Client yaw/pitch/head/body are
+     * never changed, so nothing visibly rotates.
+     */
+    private boolean placeAnyLook(BlockPos pos, FindItemResult result) {
+        Direction side = BlockUtils.getPlaceSide(pos);
+        BlockPos neighbour;
+        Vec3d hitPos = Vec3d.ofCenter(pos);
+        if (side == null) {
+            side = Direction.UP;
+            neighbour = pos;
+        } else {
+            neighbour = pos.offset(side);
+            hitPos = hitPos.add(side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
+        }
+        BlockHitResult hit = new BlockHitResult(hitPos, side.getOpposite(), neighbour, false);
+
+        Vec3d eye = mc.player.getEyePos();
+        double dx = hitPos.x - eye.x;
+        double dy = hitPos.y - eye.y;
+        double dz = hitPos.z - eye.z;
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+
+        InvUtils.swap(result.slot(), true);
+        mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
+            yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
+        ActionResult action = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
+        if (action.isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
+        mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
+            mc.player.getYaw(), mc.player.getPitch(), mc.player.isOnGround(), mc.player.horizontalCollision));
+        InvUtils.swapBack();
+        return action.isAccepted();
     }
 
     private void placeTick(WorldSchematic schematicWorld) {
@@ -238,7 +273,7 @@ public class LitematicaPrinterModule extends Module {
             // if nothing ends up placed. Cool this position down so a
             // rejected placement cannot starve every other candidate.
             attemptCooldownUntil.put(pos, tick + ATTEMPT_COOLDOWN_TICKS);
-            if (BlockUtils.place(pos, result, false, 50)) {
+            if (placeAnyLook(pos, result)) {
                 placedCount++;
             }
             aimTarget = null;
