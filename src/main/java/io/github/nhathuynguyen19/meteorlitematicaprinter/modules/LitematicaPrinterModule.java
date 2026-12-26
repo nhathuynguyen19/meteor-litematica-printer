@@ -137,6 +137,11 @@ public class LitematicaPrinterModule extends Module {
     private int hudTotal;
     private int hudMissing;
     private String hudCurrentBlock = "-";
+    private BlockPos pendingPos;
+    private BlockHitResult pendingHit;
+    private int pendingSlot;
+    private Item pendingItem;
+    private long pendingExecuteTick;
     private int warnCooldown;
     private final Map<BlockPos, Long> attemptCooldownUntil = new HashMap<>();
     private BlockPos routeTarget;
@@ -192,7 +197,8 @@ public class LitematicaPrinterModule extends Module {
         // matching the schematic; placing only while sneaking also stops
         // clicks from using interactive neighbour blocks instead of placing.
         boolean sneakGateOpen = !requireSneak.get() || mc.player.isSneaking();
-        if (sneakGateOpen) placeTick(schematicWorld);
+        if (pendingPos != null && tick >= pendingExecuteTick) executePending();
+        if (sneakGateOpen && pendingPos == null) placeTick(schematicWorld);
 
         // No auto movement at all (user request): he moves himself.
         stopRouting();
@@ -272,21 +278,36 @@ public class LitematicaPrinterModule extends Module {
             };
         }
 
-        InvUtils.swap(result.slot(), true);
-        // Never click with the wrong block in hand: if the hotbar swap did
-        // not select exactly the schematic block's item, abort this attempt.
-        if (!mc.player.getMainHandStack().isOf(desiredItem)) {
-            InvUtils.swapBack();
-            return false;
-        }
+        // Two-phase placement (learned from reference jar static inspection):
+        // send the spoofed look first, let it settle one tick, then interact.
+        // Instant look+interact in the same tick gets rejected/kicked.
         mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
             yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
+        pendingPos = pos;
+        pendingHit = hit;
+        pendingSlot = result.slot();
+        pendingItem = desiredItem;
+        pendingExecuteTick = tick + 1;
+        return true;
+    }
+
+    private void executePending() {
+        BlockPos pos = pendingPos;
+        BlockHitResult hit = pendingHit;
+        int slot = pendingSlot;
+        Item item = pendingItem;
+        pendingPos = null;
+        pendingHit = null;
+        pendingItem = null;
+        if (mc.player == null || mc.interactionManager == null) return;
+        InvUtils.swap(slot, true);
+        if (!mc.player.getMainHandStack().isOf(item)) {
+            InvUtils.swapBack();
+            return;
+        }
         ActionResult action = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
         if (action.isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
-        // No restore look packet: the next vanilla movement packet carries
-        // the real look again. Halves packet rate (server kick risk).
         InvUtils.swapBack();
-        return action.isAccepted();
     }
 
     private void placeTick(WorldSchematic schematicWorld) {
