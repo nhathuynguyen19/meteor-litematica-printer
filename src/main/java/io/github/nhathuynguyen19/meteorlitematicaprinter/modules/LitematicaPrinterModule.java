@@ -95,7 +95,7 @@ public class LitematicaPrinterModule extends Module {
 
     private final Setting<Integer> delay = sgGeneral.add(new IntSetting.Builder()
         .name("delay")
-        .description("Ticks to wait between placement ticks. 0 places every tick.")
+        .description("Ticks to wait between placements. Minimum 4 is enforced so servers do not kick for packet rate.")
         .defaultValue(10)
         .range(0, 40)
         .sliderMax(20)
@@ -142,6 +142,9 @@ public class LitematicaPrinterModule extends Module {
     private int pendingSlot;
     private Item pendingItem;
     private long pendingExecuteTick;
+    private float pendingYaw;
+    private float pendingPitch;
+    private int hudWrong;
     private int warnCooldown;
     private final Map<BlockPos, Long> attemptCooldownUntil = new HashMap<>();
     private BlockPos routeTarget;
@@ -197,7 +200,6 @@ public class LitematicaPrinterModule extends Module {
         // matching the schematic; placing only while sneaking also stops
         // clicks from using interactive neighbour blocks instead of placing.
         boolean sneakGateOpen = !requireSneak.get() || mc.player.isSneaking();
-        if (pendingPos != null && tick >= pendingExecuteTick) executePending();
         if (sneakGateOpen && pendingPos == null) placeTick(schematicWorld);
 
         // No auto movement at all (user request): he moves himself.
@@ -240,17 +242,19 @@ public class LitematicaPrinterModule extends Module {
 
         // Match schematic orientation: for blocks with a facing, aim the
         // look packet so vanilla placement produces the schematic facing.
-        // Dispenser/dropper/piston face toward the placer, so look opposite
-        // the desired facing. Observer is the exception (v0.2.11 fix,
-        // user video 26/12: placed observers showed purple = wrong state):
-        // its facing equals the placer's look direction - the observing
-        // face points away from the placer and the red-dot output toward
-        // them - so look along the desired facing, like stairs.
+        // Observer/dispenser/dropper/piston face toward the placer, so look
+        // opposite the desired facing; stairs and similar face along look.
+        // (v0.2.11 flipped observer and the user video 26/12 17:37 still
+        // showed purple wrong-state observers, so observer faces the placer
+        // like the others. The real bug was timing, fixed in v0.2.12: the
+        // spoofed look packet was sent at TickEvent.Post and the vanilla
+        // movement packet of the next tick overwrote the server rotation
+        // before the interact, so placement followed the real camera.)
         BlockState desiredState = schematicWorld.getBlockState(pos);
         if (desiredState.contains(Properties.FACING)) {
             Direction facing = desiredState.get(Properties.FACING);
             String blockName = desiredState.getBlock().getTranslationKey();
-            boolean facesPlacer = blockName.contains("dispenser")
+            boolean facesPlacer = blockName.contains("observer") || blockName.contains("dispenser")
                 || blockName.contains("dropper") || blockName.contains("piston");
             Direction look = facesPlacer ? facing.getOpposite() : facing;
             if (look == Direction.UP) pitch = -90f;
@@ -307,11 +311,12 @@ public class LitematicaPrinterModule extends Module {
             };
         }
 
-        // Two-phase placement (learned from reference jar static inspection):
-        // send the spoofed look first, let it settle one tick, then interact.
-        // Instant look+interact in the same tick gets rejected/kicked.
-        mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
-            yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
+        // Two-phase placement: queue here (TickEvent.Post), execute at the
+        // next TickEvent.Pre, sending the look packet immediately before
+        // the interact so no vanilla movement packet can overwrite the
+        // server rotation in between (v0.2.12 root-cause fix).
+        pendingYaw = yaw;
+        pendingPitch = pitch;
         pendingPos = pos;
         pendingHit = hit;
         pendingSlot = result.slot();
@@ -320,23 +325,37 @@ public class LitematicaPrinterModule extends Module {
         return true;
     }
 
+    @EventHandler
+    private void onTickPre(TickEvent.Pre event) {
+        if (pendingPos != null) executePending();
+    }
+
     private void executePending() {
         BlockPos pos = pendingPos;
         BlockHitResult hit = pendingHit;
         int slot = pendingSlot;
         Item item = pendingItem;
+        float yaw = pendingYaw;
+        float pitch = pendingPitch;
         pendingPos = null;
         pendingHit = null;
         pendingItem = null;
-        if (mc.player == null || mc.interactionManager == null) return;
-        InvUtils.swap(slot, true);
+        if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
+        // Cancel if Shift was released or the spot no longer needs the block.
+        if (requireSneak.get() && !mc.player.isSneaking()) return;
+        WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
+        if (schematicWorld == null || !isMissing(schematicWorld, pos)) return;
+        mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
+            yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
+        boolean swapped = slot != mc.player.getInventory().getSelectedSlot();
+        if (swapped) InvUtils.swap(slot, true);
         if (!mc.player.getMainHandStack().isOf(item)) {
-            InvUtils.swapBack();
+            if (swapped) InvUtils.swapBack();
             return;
         }
         ActionResult action = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
         if (action.isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
-        InvUtils.swapBack();
+        if (swapped) InvUtils.swapBack();
     }
 
     private void placeTick(WorldSchematic schematicWorld) {
@@ -377,7 +396,8 @@ public class LitematicaPrinterModule extends Module {
             // rotates the head in third person, so place with rotate=false.
             double angleError = 0;
 
-            boolean delayReady = delay.get() == 0 || tick % (delay.get() + 1) == 0;
+            int effectiveDelay = Math.max(delay.get(), 4);
+            boolean delayReady = tick % (effectiveDelay + 1) == 0;
             if (!delayReady) return;
             // Still turning toward it: wait, unless we have been aiming at
             // the same block for a while (e.g. the user is fighting the
@@ -469,6 +489,19 @@ public class LitematicaPrinterModule extends Module {
         List<BlockPos> candidates = new ArrayList<>(found.size());
         for (Candidate c : found) candidates.add(c.pos());
         return candidates;
+    }
+
+    /** Same block type placed, but orientation differs from the schematic (purple overlay). */
+    private boolean isWrongOrientation(WorldSchematic schematicWorld, BlockPos pos) {
+        BlockState desired = schematicWorld.getBlockState(pos);
+        BlockState current = mc.world.getBlockState(pos);
+        if (current.getBlock() != desired.getBlock()) return false;
+        if (desired.contains(Properties.FACING) && current.contains(Properties.FACING)
+            && desired.get(Properties.FACING) != current.get(Properties.FACING)) return true;
+        if (desired.contains(Properties.HORIZONTAL_FACING) && current.contains(Properties.HORIZONTAL_FACING)
+            && desired.get(Properties.HORIZONTAL_FACING) != current.get(Properties.HORIZONTAL_FACING)) return true;
+        return desired.contains(Properties.AXIS) && current.contains(Properties.AXIS)
+            && desired.get(Properties.AXIS) != current.get(Properties.AXIS);
     }
 
     /** True when the schematic wants a placeable block here and it is not there yet. */
@@ -620,6 +653,7 @@ public class LitematicaPrinterModule extends Module {
     private void updateHud(WorldSchematic schematicWorld) {
         int total = 0;
         int missing = 0;
+        int wrong = 0;
         String current = "-";
         double bestDistSq = Double.MAX_VALUE;
         for (SchematicPlacement placement : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements()) {
@@ -640,7 +674,8 @@ public class LitematicaPrinterModule extends Module {
                             BlockState desired = schematicWorld.getBlockState(pos);
                             if (desired.isAir()) continue;
                             total++;
-                            if (isMissing(schematicWorld, pos)) {
+                            if (isMissing(schematicWorld, pos) || isWrongOrientation(schematicWorld, pos)) {
+                                if (isWrongOrientation(schematicWorld, pos)) wrong++;
                                 missing++;
                                 double distSq = mc.player.squaredDistanceTo(Vec3d.ofCenter(pos));
                                 if (distSq < bestDistSq) {
@@ -655,6 +690,7 @@ public class LitematicaPrinterModule extends Module {
         }
         hudTotal = total;
         hudMissing = missing;
+        hudWrong = wrong;
         hudCurrentBlock = current;
     }
 
@@ -662,7 +698,8 @@ public class LitematicaPrinterModule extends Module {
     private void onRender2D(Render2DEvent event) {
         if (!isActive() || mc.player == null) return;
         String line1 = "Auto Printer: " + hudMissing + "/" + hudTotal + " remaining";
-        String line2 = hudCurrentBlock + " | Shift: " + (mc.player.isSneaking() ? "ON" : "OFF - hold Shift");
+        String line2 = hudCurrentBlock + " | Shift: " + (mc.player.isSneaking() ? "ON" : "OFF - hold Shift")
+            + (hudWrong > 0 ? " | wrong-state " + hudWrong + " - break purple" : "");
         event.drawContext.fill(4, 4, 4 + Math.max(mc.textRenderer.getWidth(line1), mc.textRenderer.getWidth(line2)) + 8, 30, 0x88000000);
         event.drawContext.drawTextWithShadow(mc.textRenderer, line1, 8, 8, 0xFFFFFFFF);
         event.drawContext.drawTextWithShadow(mc.textRenderer, line2, 8, 19, 0xFF55FF55);
