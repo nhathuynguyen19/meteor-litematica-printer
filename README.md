@@ -125,7 +125,7 @@ main-hand item/count before/after, horizontal speed, onGround,
 sneaking, delay, ticks since last place, interact tick delta,
 singleplayer vs server, and server confirm/reject outcome.
 
-## No hotbar swap for normal blocks (v0.2.38)
+## No hotbar swap for normal blocks (v0.2.38, aim-by-schematic-direction in v0.2.39)
 
 Quan confirmed 26/12 22:31: every placed block appears then disappears
 (server rejects, `placed=0` in his screenshot), and the hotbar must not
@@ -147,3 +147,6 @@ facing/horizontal-facing/axis/half equals the schematic state
 from the current position can produce that direction, it does not place
 the block wrong (`ORIENTATION_NOT_REACHABLE_FROM_HERE`) - move to another
 side and it becomes placeable.
+
+v0.2.39 supersedes the first 0.2.38 jar sent to Discord (that build had
+no-swap but not yet aim-by-schematic-direction).

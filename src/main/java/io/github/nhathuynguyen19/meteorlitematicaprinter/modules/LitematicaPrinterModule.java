@@ -305,7 +305,7 @@ public class LitematicaPrinterModule extends Module {
         tcDone = false;
         tcSnapshot = "";
         tcManualCount = -1;
-        logInfo("[MLP] INFO event=ACTIVATE state=PREVIEW version=0.2.38 range={} delayTicks={} debug={} holdShiftToPlace={} keepHeadStill={} buildKey={} testcase={}",
+        logInfo("[MLP] INFO event=ACTIVATE state=PREVIEW version=0.2.39 range={} delayTicks={} debug={} holdShiftToPlace={} keepHeadStill={} buildKey={} testcase={}",
             range.get(), delay.get(), debug.get(), requireSneak.get(), keepHeadStill.get(), startBuildingKey.get(), debugTestcase.get());
         if (debugTestcase.get() > 0) {
             logInfo("[MLP] INFO event=TESTCASE_READY tc={} name={} instruction={}", debugTestcase.get(), testcaseName(), testcaseInstruction());
@@ -339,7 +339,7 @@ public class LitematicaPrinterModule extends Module {
             debugFilePath = logsDir.resolve(DEBUG_LOG_FILE_NAME);
             debugFileWriter = Files.newBufferedWriter(debugFilePath, StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-            debugFileWriter.write("# MeteorLitematicaPrinter debug log v0.2.38 - overwritten every time the module is turned ON (each test)");
+            debugFileWriter.write("# MeteorLitematicaPrinter debug log v0.2.39 - overwritten every time the module is turned ON (each test)");
             debugFileWriter.newLine();
             debugFileWriter.write("# Started: " + LocalDateTime.now().format(DEBUG_TIME) + "  File: " + debugFilePath.toAbsolutePath());
             debugFileWriter.newLine();
