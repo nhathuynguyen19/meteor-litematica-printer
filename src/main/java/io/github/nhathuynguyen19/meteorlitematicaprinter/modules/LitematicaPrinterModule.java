@@ -32,6 +32,7 @@ import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.state.property.Properties;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
@@ -101,6 +102,13 @@ public class LitematicaPrinterModule extends Module {
         .build()
     );
 
+
+    private final Setting<Boolean> requireSneak = sgGeneral.add(new BoolSetting.Builder()
+        .name("require-sneak")
+        .description("Only place blocks while holding Shift (sneak). Turn off to place automatically whenever the module is active.")
+        .defaultValue(true)
+        .build()
+    );
 
     private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
         .name("debug")
@@ -185,9 +193,14 @@ public class LitematicaPrinterModule extends Module {
             return;
         }
 
-        placeTick(schematicWorld);
+        // v0.2.6: restore the Shift gate (removed in v0.2.3). The user
+        // reported blocks being placed before Shift was held and not
+        // matching the schematic; placing only while sneaking also stops
+        // clicks from using interactive neighbour blocks instead of placing.
+        boolean sneakGateOpen = !requireSneak.get() || mc.player.isSneaking();
+        if (sneakGateOpen) placeTick(schematicWorld);
 
-        if (autoRoute.get() && collectCandidates(schematicWorld).isEmpty()) routeTick(schematicWorld);
+        if (sneakGateOpen && autoRoute.get() && collectCandidates(schematicWorld).isEmpty()) routeTick(schematicWorld);
         else stopRouting();
         if (tick % 20 == 0) updateHud(schematicWorld);
         debugTick(schematicWorld);
@@ -199,7 +212,13 @@ public class LitematicaPrinterModule extends Module {
      * restores the original look packet. Client yaw/pitch/head/body are
      * never changed, so nothing visibly rotates.
      */
-    private boolean placeAnyLook(BlockPos pos, FindItemResult result) {
+    private boolean placeAnyLook(WorldSchematic schematicWorld, BlockPos pos, FindItemResult result) {
+        // Re-verify against the schematic at click time: the desired block
+        // must still be wanted here and the world position must still be
+        // replaceable, otherwise skip instead of placing off-schematic.
+        if (!isMissing(schematicWorld, pos)) return false;
+        Item desiredItem = schematicWorld.getBlockState(pos).getBlock().asItem();
+        if (desiredItem == Items.AIR) return false;
         Direction side = BlockUtils.getPlaceSide(pos);
         BlockPos neighbour;
         Vec3d hitPos = Vec3d.ofCenter(pos);
@@ -219,7 +238,53 @@ public class LitematicaPrinterModule extends Module {
         float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
         float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
 
+        // Match schematic orientation: for blocks with a facing, aim the
+        // look packet so vanilla placement produces the schematic facing.
+        // Observer/dispenser/dropper/piston face toward the placer, so look
+        // opposite the desired facing; stairs and similar face along look.
+        BlockState desiredState = schematicWorld.getBlockState(pos);
+        if (desiredState.contains(Properties.FACING)) {
+            Direction facing = desiredState.get(Properties.FACING);
+            String blockName = desiredState.getBlock().getTranslationKey();
+            boolean facesPlacer = blockName.contains("observer") || blockName.contains("dispenser")
+                || blockName.contains("dropper") || blockName.contains("piston");
+            Direction look = facesPlacer ? facing.getOpposite() : facing;
+            if (look == Direction.UP) pitch = -90f;
+            else if (look == Direction.DOWN) pitch = 90f;
+            else {
+                pitch = 0f;
+                yaw = switch (look) {
+                    case SOUTH -> 0f;
+                    case WEST -> 90f;
+                    case NORTH -> 180f;
+                    case EAST -> -90f;
+                    default -> yaw;
+                };
+            }
+        } else if (desiredState.contains(Properties.HORIZONTAL_FACING)) {
+            Direction facing = desiredState.get(Properties.HORIZONTAL_FACING);
+            String blockName = desiredState.getBlock().getTranslationKey();
+            boolean facesPlacer = blockName.contains("observer") || blockName.contains("dispenser")
+                || blockName.contains("dropper") || blockName.contains("piston")
+                || blockName.contains("furnace") || blockName.contains("chest");
+            Direction look = facesPlacer ? facing.getOpposite() : facing;
+            pitch = 0f;
+            yaw = switch (look) {
+                case SOUTH -> 0f;
+                case WEST -> 90f;
+                case NORTH -> 180f;
+                case EAST -> -90f;
+                default -> yaw;
+            };
+        }
+
         InvUtils.swap(result.slot(), true);
+        // Never click with the wrong block in hand: if the hotbar swap did
+        // not select exactly the schematic block's item, abort this attempt.
+        if (!mc.player.getMainHandStack().isOf(desiredItem)) {
+            InvUtils.swapBack();
+            return false;
+        }
         mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
             yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
         ActionResult action = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
@@ -279,7 +344,7 @@ public class LitematicaPrinterModule extends Module {
             // if nothing ends up placed. Cool this position down so a
             // rejected placement cannot starve every other candidate.
             attemptCooldownUntil.put(pos, tick + ATTEMPT_COOLDOWN_TICKS);
-            if (placeAnyLook(pos, result)) {
+            if (placeAnyLook(schematicWorld, pos, result)) {
                 placedCount++;
             }
             aimTarget = null;
@@ -316,10 +381,35 @@ public class LitematicaPrinterModule extends Module {
         record Candidate(BlockPos pos, boolean hasSide, double distSq) {}
         List<Candidate> found = new ArrayList<>();
 
+        // Only positions inside an enabled placement's sub-region boxes:
+        // the schematic world can still hold blocks from disabled or other
+        // placements, and placing those is "not according to the schematic".
+        List<int[]> enabledBoxes = new ArrayList<>();
+        for (SchematicPlacement placement : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements()) {
+            if (!placement.isEnabled()) continue;
+            for (Box box : placement.getSubRegionBoxes(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED).values()) {
+                BlockPos p1 = box.getPos1();
+                BlockPos p2 = box.getPos2();
+                enabledBoxes.add(new int[]{
+                    Math.min(p1.getX(), p2.getX()), Math.max(p1.getX(), p2.getX()),
+                    Math.min(p1.getY(), p2.getY()), Math.max(p1.getY(), p2.getY()),
+                    Math.min(p1.getZ(), p2.getZ()), Math.max(p1.getZ(), p2.getZ())});
+            }
+        }
+        if (enabledBoxes.isEmpty()) return List.of();
+
         for (int x = playerPos.getX() - radius; x <= playerPos.getX() + radius; x++) {
             for (int y = playerPos.getY() - radius; y <= playerPos.getY() + radius; y++) {
                 for (int z = playerPos.getZ() - radius; z <= playerPos.getZ() + radius; z++) {
                     BlockPos pos = new BlockPos(x, y, z);
+                    boolean inEnabledBox = false;
+                    for (int[] b : enabledBoxes) {
+                        if (x >= b[0] && x <= b[1] && y >= b[2] && y <= b[3] && z >= b[4] && z <= b[5]) {
+                            inEnabledBox = true;
+                            break;
+                        }
+                    }
+                    if (!inEnabledBox) continue;
                     double distSq = eye.squaredDistanceTo(Vec3d.ofCenter(pos));
                     if (distSq > rangeSq) continue;
                     if (!isMissing(schematicWorld, pos)) continue;
