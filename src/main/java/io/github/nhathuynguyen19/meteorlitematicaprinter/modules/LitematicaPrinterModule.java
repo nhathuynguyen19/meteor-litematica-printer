@@ -6,7 +6,10 @@ import fi.dy.masa.litematica.schematic.placement.SubRegionPlacement;
 import fi.dy.masa.litematica.selection.Box;
 import fi.dy.masa.litematica.world.SchematicWorldHandler;
 import fi.dy.masa.litematica.world.WorldSchematic;
+import meteordevelopment.meteorclient.events.render.Render3DEvent;
+import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.settings.DoubleSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
@@ -16,6 +19,8 @@ import io.github.nhathuynguyen19.meteorlitematicaprinter.MeteorLitematicaPrinter
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
+import meteordevelopment.meteorclient.utils.player.Rotations;
+import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.block.BlockState;
@@ -82,7 +87,7 @@ public class LitematicaPrinterModule extends Module {
 
     private final Setting<Integer> blocksPerTick = sgGeneral.add(new IntSetting.Builder()
         .name("blocks-per-tick")
-        .description("Maximum number of blocks placed per placement tick.")
+        .description("Reserved: placement is one smooth-aimed block per delay interval.")
         .defaultValue(1)
         .range(1, 8)
         .sliderMax(8)
@@ -100,11 +105,18 @@ public class LitematicaPrinterModule extends Module {
 
     private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
         .name("rotate")
-        .description("Rotate towards the block being placed, like a normal right-click placement.")
+        .description("Turn smoothly (eased, a few degrees per tick) towards the block before placing it, instead of snapping.")
         .defaultValue(true)
         .build()
     );
 
+
+    private final Setting<Boolean> showRangeCircle = sgGeneral.add(new BoolSetting.Builder()
+        .name("show-range-circle")
+        .description("Draw a circle around you whose radius equals the placement range.")
+        .defaultValue(true)
+        .build()
+    );
 
     private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
         .name("debug")
@@ -116,6 +128,13 @@ public class LitematicaPrinterModule extends Module {
     private final Setting<Boolean> autoRoute = sgGeneral.add(new BoolSetting.Builder()
         .name("auto-route")
         .description("Walk (normal forward/jump keys, normal speed) toward the nearest unplaced schematic block when none is in reach.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> reachCircle = sgGeneral.add(new BoolSetting.Builder()
+        .name("reach-circle")
+        .description("Draw a circle around you with radius equal to the placement range.")
         .defaultValue(true)
         .build()
     );
@@ -134,6 +153,8 @@ public class LitematicaPrinterModule extends Module {
     private BlockPos routeTarget;
     private long nextRouteScanTick;
     private boolean routing;
+    private BlockPos aimTarget;
+    private int aimTicks;
 
     public LitematicaPrinterModule() {
         super(MeteorLitematicaPrinterAddon.CATEGORY, "litematica-printer",
@@ -149,6 +170,8 @@ public class LitematicaPrinterModule extends Module {
         routeTarget = null;
         nextRouteScanTick = 0;
         routing = false;
+        aimTarget = null;
+        aimTicks = 0;
     }
 
     @Override
@@ -175,9 +198,7 @@ public class LitematicaPrinterModule extends Module {
             return;
         }
 
-        if (delay.get() == 0 || tick % (delay.get() + 1) == 0) {
-            placeTick(schematicWorld);
-        }
+        placeTick(schematicWorld);
 
         if (autoRoute.get() && collectCandidates(schematicWorld).isEmpty()) routeTick(schematicWorld);
         else stopRouting();
@@ -188,11 +209,9 @@ public class LitematicaPrinterModule extends Module {
         attemptCooldownUntil.values().removeIf(until -> until <= tick);
 
         List<BlockPos> candidates = collectCandidates(schematicWorld);
-        int placedThisTick = 0;
         boolean missingItem = false;
 
         for (BlockPos pos : candidates) {
-            if (placedThisTick >= blocksPerTick.get()) break;
             if (attemptCooldownUntil.containsKey(pos)) continue;
 
             BlockState desired = schematicWorld.getBlockState(pos);
@@ -207,49 +226,107 @@ public class LitematicaPrinterModule extends Module {
                 continue;
             }
 
+            // Smooth aim: ease yaw/pitch toward this block a few degrees
+            // per tick (like a person turning), and only click once we are
+            // roughly facing it. The old code used Meteor's Rotations snap,
+            // which jerked the camera straight to each candidate and spun
+            // wildly between attempts. Placing with rotate=false after our
+            // own eased turn keeps the movement packet rotation honest and
+            // smooth, so servers accept the click.
+            if (!pos.equals(aimTarget)) {
+                aimTarget = pos;
+                aimTicks = 0;
+            }
+            aimTicks++;
+            double angleError = rotate.get() ? smoothTurnTo(Vec3d.ofCenter(pos)) : 0;
+
+            boolean delayReady = delay.get() == 0 || tick % (delay.get() + 1) == 0;
+            if (!delayReady) return;
+            // Still turning toward it: wait, unless we have been aiming at
+            // the same block for a while (e.g. the user is fighting the
+            // turn with the mouse) - then place anyway.
+            if (angleError > 10 && aimTicks < 15) return;
+
             // BlockUtils.place reports success once the click is queued, even
             // if nothing ends up placed. Cool this position down so a
             // rejected placement cannot starve every other candidate.
             attemptCooldownUntil.put(pos, tick + ATTEMPT_COOLDOWN_TICKS);
-            if (BlockUtils.place(pos, result, rotate.get() || !mc.isInSingleplayer(), 50)) {
-                placedThisTick++;
+            if (BlockUtils.place(pos, result, false, 50)) {
                 placedCount++;
             }
+            aimTarget = null;
+            aimTicks = 0;
+            return; // one placement attempt per delay interval
         }
 
-        if (missingItem && placedThisTick == 0) {
+        if (missingItem) {
             warnThrottled("Missing blocks in hotbar for the schematic around you. Put the needed blocks on your hotbar.");
         }
     }
 
     /**
-     * Positions near the player where the schematic wants a block, the real
-     * world is still replaceable, the block is within reach, and there is a
-     * solid neighbour face to click (vanilla placement needs one; without it
-     * the click is silently rejected). Sorted bottom-up, then nearest first,
-     * so lower layers get support first.
+     * Eases the player's yaw/pitch toward a point: proportional step
+     * (fast when far off, gentle when nearly there), capped per tick.
+     * Returns the remaining angle error in degrees after this tick's turn.
+     */
+    private double smoothTurnTo(Vec3d target) {
+        double desiredYaw = Rotations.getYaw(target);
+        double desiredPitch = Rotations.getPitch(target);
+        float yawDelta = MathHelper.wrapDegrees((float) (desiredYaw - mc.player.getYaw()));
+        float pitchDelta = (float) (desiredPitch - mc.player.getPitch());
+
+        float yawStep = MathHelper.clamp(yawDelta * 0.4f, -6f, 6f);
+        float pitchStep = MathHelper.clamp(pitchDelta * 0.4f, -4.5f, 4.5f);
+        float newYaw = mc.player.getYaw() + yawStep;
+        mc.player.setYaw(newYaw);
+        mc.player.setHeadYaw(newYaw);
+        mc.player.setBodyYaw(newYaw);
+        mc.player.setPitch(MathHelper.clamp(mc.player.getPitch() + pitchStep, -90f, 90f));
+
+        return Math.max(Math.abs(yawDelta - yawStep), Math.abs(pitchDelta - pitchStep));
+    }
+
+    /**
+     * Positions near the player where the schematic wants a block and the
+     * real world is still replaceable, within eye reach. Positions with a
+     * solid neighbour face to click come first, then lowest, then nearest,
+     * so lower layers get support first; floating positions with no face
+     * (the first block of a layer) are still included, last.
      */
     private List<BlockPos> collectCandidates(WorldSchematic schematicWorld) {
         BlockPos playerPos = mc.player.getBlockPos();
         int radius = (int) Math.ceil(range.get());
         double rangeSq = range.get() * range.get();
-        List<BlockPos> candidates = new ArrayList<>();
+        Vec3d eye = mc.player.getEyePos();
+        // Candidates with a solid neighbour face to click are preferred,
+        // but a position without one (the floating first block of a
+        // schematic layer) is still attempted: vanilla placement against
+        // the replaceable target position itself works, and excluding it
+        // made the first block unplaceable forever while auto-route spun
+        // around it. Reach is measured from the eyes, like vanilla block
+        // interaction, not from the feet - feet-based range let through
+        // clicks the server then rejected as out of reach.
+        record Candidate(BlockPos pos, boolean hasSide, double distSq) {}
+        List<Candidate> found = new ArrayList<>();
 
         for (int x = playerPos.getX() - radius; x <= playerPos.getX() + radius; x++) {
             for (int y = playerPos.getY() - radius; y <= playerPos.getY() + radius; y++) {
                 for (int z = playerPos.getZ() - radius; z <= playerPos.getZ() + radius; z++) {
                     BlockPos pos = new BlockPos(x, y, z);
-                    if (mc.player.squaredDistanceTo(Vec3d.ofCenter(pos)) > rangeSq) continue;
+                    double distSq = eye.squaredDistanceTo(Vec3d.ofCenter(pos));
+                    if (distSq > rangeSq) continue;
                     if (!isMissing(schematicWorld, pos)) continue;
-                    if (BlockUtils.getPlaceSide(pos) == null) continue;
-
-                    candidates.add(pos);
+                    found.add(new Candidate(pos, BlockUtils.getPlaceSide(pos) != null, distSq));
                 }
             }
         }
 
-        candidates.sort(Comparator
-            .comparingDouble(pos -> mc.player.squaredDistanceTo(Vec3d.ofCenter(pos))));
+        found.sort(Comparator
+            .comparing((Candidate c) -> !c.hasSide())
+            .thenComparingInt(c -> c.pos().getY())
+            .thenComparingDouble(Candidate::distSq));
+        List<BlockPos> candidates = new ArrayList<>(found.size());
+        for (Candidate c : found) candidates.add(c.pos());
         return candidates;
     }
 
@@ -297,7 +374,7 @@ public class LitematicaPrinterModule extends Module {
         // turning at a bounded rate, then hold the normal forward key.
         float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
         float yawDelta = MathHelper.wrapDegrees(desiredYaw - mc.player.getYaw());
-        float newYaw = mc.player.getYaw() + MathHelper.clamp(yawDelta, -4f, 4f);
+        float newYaw = mc.player.getYaw() + MathHelper.clamp(yawDelta, -2.5f, 2.5f);
         mc.player.setYaw(newYaw);
         mc.player.setHeadYaw(newYaw);
 
@@ -362,12 +439,51 @@ public class LitematicaPrinterModule extends Module {
         return bestWithItem != null ? bestWithItem : bestAny;
     }
 
+    /** Circle around the player with radius = placement range. */
+    @EventHandler
+    private void onRender3D(Render3DEvent event) {
+        if (!showRangeCircle.get() || mc.player == null) return;
+        Vec3d center = mc.player.getLerpedPos(event.tickDelta);
+        double y = center.y + 0.05;
+        double r = range.get();
+        Color color = new Color(0, 220, 255, 200);
+        int segments = 72;
+        double prevX = center.x + r;
+        double prevZ = center.z;
+        for (int i = 1; i <= segments; i++) {
+            double angle = 2 * Math.PI * i / segments;
+            double x = center.x + Math.cos(angle) * r;
+            double z = center.z + Math.sin(angle) * r;
+            event.renderer.line(prevX, y, prevZ, x, y, z, color);
+            prevX = x;
+            prevZ = z;
+        }
+    }
+
     private void stopRouting() {
         if (!routing) return;
         routing = false;
         if (mc.options != null) {
             mc.options.forwardKey.setPressed(false);
             mc.options.jumpKey.setPressed(false);
+        }
+    }
+
+    @EventHandler
+    private void onRender(Render3DEvent event) {
+        if (!reachCircle.get() || mc.player == null) return;
+        double cx = mc.player.getX();
+        double cy = mc.player.getY() + 0.05;
+        double cz = mc.player.getZ();
+        double r = range.get();
+        Color color = new Color(85, 255, 85, 200);
+        int segments = 64;
+        for (int i = 0; i < segments; i++) {
+            double a1 = Math.PI * 2 * i / segments;
+            double a2 = Math.PI * 2 * (i + 1) / segments;
+            event.renderer.line(
+                cx + Math.cos(a1) * r, cy, cz + Math.sin(a1) * r,
+                cx + Math.cos(a2) * r, cy, cz + Math.sin(a2) * r, color);
         }
     }
 
