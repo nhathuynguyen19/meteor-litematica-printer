@@ -32,6 +32,8 @@ import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.world.RaycastContext;
 import net.minecraft.state.property.Properties;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.BlockPos;
@@ -221,17 +223,14 @@ public class LitematicaPrinterModule extends Module {
         if (!isMissing(schematicWorld, pos)) return false;
         Item desiredItem = schematicWorld.getBlockState(pos).getBlock().asItem();
         if (desiredItem == Items.AIR) return false;
-        Direction side = BlockUtils.getPlaceSide(pos);
-        BlockPos neighbour;
-        Vec3d hitPos = Vec3d.ofCenter(pos);
-        if (side == null) {
-            side = Direction.UP;
-            neighbour = pos;
-        } else {
-            neighbour = pos.offset(side);
-            hitPos = hitPos.add(side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
-        }
-        BlockHitResult hit = new BlockHitResult(hitPos, side.getOpposite(), neighbour, false);
+        // v0.2.17 (user request 26/12 18:00): only place where the block
+        // can actually be placed from here. Being inside the range circle
+        // is not enough: the clicked neighbour face must be visible from
+        // the eyes with nothing occluding it. Occluded positions are
+        // skipped until the player moves to where the face is reachable.
+        BlockHitResult hit = visiblePlaceHit(pos);
+        if (hit == null) return false;
+        Vec3d hitPos = hit.getPos();
 
         Vec3d eye = mc.player.getEyePos();
         double dx = hitPos.x - eye.x;
@@ -345,6 +344,11 @@ public class LitematicaPrinterModule extends Module {
         if (requireSneak.get() && !mc.player.isSneaking()) return;
         WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
         if (schematicWorld == null || !isMissing(schematicWorld, pos)) return;
+        // Re-check visibility at click time: if the face became occluded
+        // (or the player moved) since queueing, do not click through it.
+        BlockHitResult visibleHit = visiblePlaceHit(pos);
+        if (visibleHit == null) return;
+        hit = visibleHit;
         mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
             yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
         boolean swapped = slot != mc.player.getInventory().getSelectedSlot();
@@ -427,25 +431,23 @@ public class LitematicaPrinterModule extends Module {
 
 
     /**
-     * Positions near the player where the schematic wants a block and the
-     * real world is still replaceable, within eye reach. Positions with a
-     * solid neighbour face to click come first, then lowest, then nearest,
-     * so lower layers get support first; floating positions with no face
-     * (the first block of a layer) are still included, last.
+     * Positions near the player where the schematic wants a block, the
+     * real world is still replaceable, and the block can actually be
+     * placed from here: within eye reach with a visible, unoccluded
+     * support face (v0.2.17). Lowest first, then nearest, so lower
+     * layers get support first. Floating or occluded positions are
+     * excluded until the player moves somewhere they are reachable.
      */
     private List<BlockPos> collectCandidates(WorldSchematic schematicWorld) {
         BlockPos playerPos = mc.player.getBlockPos();
         int radius = (int) Math.ceil(range.get());
         double rangeSq = range.get() * range.get();
         Vec3d eye = mc.player.getEyePos();
-        // Candidates with a solid neighbour face to click are preferred,
-        // but a position without one (the floating first block of a
-        // schematic layer) is still attempted: vanilla placement against
-        // the replaceable target position itself works, and excluding it
-        // made the first block unplaceable forever while auto-route spun
-        // around it. Reach is measured from the eyes, like vanilla block
+        // Reach is measured from the eyes, like vanilla block
         // interaction, not from the feet - feet-based range let through
-        // clicks the server then rejected as out of reach.
+        // clicks the server then rejected as out of reach. Since v0.2.17
+        // a candidate also needs a visible support face (see
+        // visiblePlaceHit): in-range but occluded blocks are not placed.
         record Candidate(BlockPos pos, boolean hasSide, double distSq) {}
         List<Candidate> found = new ArrayList<>();
 
@@ -481,7 +483,11 @@ public class LitematicaPrinterModule extends Module {
                     double distSq = eye.squaredDistanceTo(Vec3d.ofCenter(pos));
                     if (distSq > rangeSq) continue;
                     if (!isMissing(schematicWorld, pos)) continue;
-                    found.add(new Candidate(pos, BlockUtils.getPlaceSide(pos) != null, distSq));
+                    // v0.2.17: in range is not enough - the support face
+                    // must be visible/unoccluded from the eyes, otherwise
+                    // this position is not placeable from here at all.
+                    if (visiblePlaceHit(pos) == null) continue;
+                    found.add(new Candidate(pos, true, distSq));
                 }
             }
         }
@@ -493,6 +499,45 @@ public class LitematicaPrinterModule extends Module {
         List<BlockPos> candidates = new ArrayList<>(found.size());
         for (Candidate c : found) candidates.add(c.pos());
         return candidates;
+    }
+
+    /**
+     * A genuinely clickable placement hit for {@code pos}, or {@code null}
+     * when the block cannot be placed from the player's current position.
+     * A neighbour block must provide the support face, that face must be
+     * within reach of the eyes, and a ray from the eyes to the face must
+     * hit that exact face first - if another block occludes it, or the
+     * face points away from the player, the position is skipped instead
+     * of clicking through blocks just because it is inside the range.
+     */
+    private BlockHitResult visiblePlaceHit(BlockPos pos) {
+        Vec3d eye = mc.player.getEyePos();
+        double rangeSq = range.get() * range.get();
+        BlockHitResult best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (Direction side : Direction.values()) {
+            BlockPos neighbour = pos.offset(side);
+            BlockState neighbourState = mc.world.getBlockState(neighbour);
+            if (neighbourState.isAir() || neighbourState.isReplaceable()) continue;
+            Vec3d faceCenter = Vec3d.ofCenter(pos).add(
+                side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
+            double distSq = eye.squaredDistanceTo(faceCenter);
+            if (distSq > rangeSq || distSq >= bestDistSq) continue;
+            // Extend a hair past the face plane into the neighbour so the
+            // ray registers that face; anything occluding it is hit first
+            // and fails the exact block/face check below.
+            Vec3d end = faceCenter.add(
+                side.getOffsetX() * 0.02, side.getOffsetY() * 0.02, side.getOffsetZ() * 0.02);
+            BlockHitResult ray = mc.world.raycast(new RaycastContext(
+                eye, end, RaycastContext.ShapeType.OUTLINE,
+                RaycastContext.FluidHandling.NONE, mc.player));
+            if (ray.getType() != HitResult.Type.BLOCK) continue;
+            if (!ray.getBlockPos().equals(neighbour)) continue;
+            if (ray.getSide() != side.getOpposite()) continue;
+            best = new BlockHitResult(ray.getPos(), side.getOpposite(), neighbour, false);
+            bestDistSq = distSq;
+        }
+        return best;
     }
 
     /** Same block type placed, but orientation differs from the schematic (purple overlay). */
