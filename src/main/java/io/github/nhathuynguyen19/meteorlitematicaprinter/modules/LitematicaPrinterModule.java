@@ -254,7 +254,7 @@ public class LitematicaPrinterModule extends Module {
         if (desiredState.contains(Properties.FACING)) {
             Direction facing = desiredState.get(Properties.FACING);
             String blockName = desiredState.getBlock().getTranslationKey();
-            boolean facesPlacer = blockName.contains("observer") || blockName.contains("dispenser")
+            boolean facesPlacer = blockName.contains("dispenser")
                 || blockName.contains("dropper") || blockName.contains("piston");
             Direction look = facesPlacer ? facing.getOpposite() : facing;
             if (look == Direction.UP) pitch = -90f;
@@ -297,7 +297,7 @@ public class LitematicaPrinterModule extends Module {
         } else if (desiredState.contains(Properties.HORIZONTAL_FACING)) {
             Direction facing = desiredState.get(Properties.HORIZONTAL_FACING);
             String blockName = desiredState.getBlock().getTranslationKey();
-            boolean facesPlacer = blockName.contains("observer") || blockName.contains("dispenser")
+            boolean facesPlacer = blockName.contains("dispenser")
                 || blockName.contains("dropper") || blockName.contains("piston")
                 || blockName.contains("furnace") || blockName.contains("chest");
             Direction look = facesPlacer ? facing.getOpposite() : facing;
