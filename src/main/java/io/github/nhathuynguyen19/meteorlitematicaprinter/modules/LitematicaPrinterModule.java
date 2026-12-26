@@ -592,23 +592,24 @@ public class LitematicaPrinterModule extends Module {
     private void onRender(Render3DEvent event) {
         // Outline/circle only while the module is active (user request).
         if (!isActive() || mc.player == null) return;
-        // v0.2.24, like the reference video: missing blocks in range are
-        // translucent purple boxes with a purple outline.
-        Color highlightSide = new Color(170, 85, 255, 70);
-        Color highlightLine = new Color(190, 110, 255, 255);
+        // v0.2.28 (user request 26/12 20:31): placeable blocks are WHITE,
+        // the exact next block to be placed is PINK.
+        Color highlightSide = new Color(255, 255, 255, 70);
+        Color highlightLine = new Color(255, 255, 255, 255);
         for (BlockPos pos : highlightBlocks) {
+            if (pos.equals(nextTarget)) continue;
             event.renderer.box(pos, highlightSide, highlightLine, ShapeMode.Both, 0);
         }
         if (nextTarget != null) {
-            // Ray from the crosshair centre (eye + look direction) to the
-            // exact block that will be placed next, plus its outline.
+            // Pink filled box + ray from the crosshair centre (eye + look
+            // direction) to the exact block that will be placed next.
             Vec3d eye = mc.player.getEyePos();
             Vec3d start = eye.add(mc.player.getRotationVec(1.0f).multiply(0.35));
             Vec3d centre = Vec3d.ofCenter(nextTarget);
-            Color ray = new Color(255, 85, 255, 255);
-            event.renderer.line(start.x, start.y, start.z, centre.x, centre.y, centre.z, ray);
-            event.renderer.boxLines(nextTarget.getX(), nextTarget.getY(), nextTarget.getZ(),
-                nextTarget.getX() + 1, nextTarget.getY() + 1, nextTarget.getZ() + 1, ray, 0);
+            Color pinkSide = new Color(255, 105, 180, 90);
+            Color pinkLine = new Color(255, 105, 180, 255);
+            event.renderer.box(nextTarget, pinkSide, pinkLine, ShapeMode.Both, 0);
+            event.renderer.line(start.x, start.y, start.z, centre.x, centre.y, centre.z, pinkLine);
         }
         if (!reachCircle.get()) return;
         double cx = mc.player.getX();
