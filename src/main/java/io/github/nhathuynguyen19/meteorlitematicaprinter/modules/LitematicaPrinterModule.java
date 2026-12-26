@@ -327,7 +327,7 @@ public class LitematicaPrinterModule extends Module {
 
     @EventHandler
     private void onTickPre(TickEvent.Pre event) {
-        if (pendingPos != null) executePending();
+        if (pendingPos != null && tick >= pendingExecuteTick) executePending();
     }
 
     private void executePending() {
