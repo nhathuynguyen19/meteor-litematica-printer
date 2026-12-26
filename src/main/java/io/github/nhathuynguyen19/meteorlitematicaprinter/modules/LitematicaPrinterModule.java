@@ -93,7 +93,7 @@ public class LitematicaPrinterModule extends Module {
     private final Setting<Integer> delay = sgGeneral.add(new IntSetting.Builder()
         .name("delay")
         .description("Ticks to wait between placement ticks. 0 places every tick.")
-        .defaultValue(2)
+        .defaultValue(5)
         .range(0, 40)
         .sliderMax(20)
         .build()
