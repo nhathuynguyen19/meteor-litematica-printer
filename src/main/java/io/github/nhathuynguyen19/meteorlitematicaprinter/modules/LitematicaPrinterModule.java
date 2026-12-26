@@ -321,9 +321,18 @@ public class LitematicaPrinterModule extends Module {
         if (desiredItem == Items.AIR) return false;
         FindItemResult result = InvUtils.findInHotbar(desiredItem);
         if (!result.found()) return false;
-        // Head still (default): rotate=false sends no look rotation at
-        // all, so the player's head does not move, like the video.
-        return BlockUtils.place(pos, result, !keepHeadStill.get(), 50);
+        BlockHitResult hit = visiblePlaceHit(pos);
+        if (hit == null) return false;
+        if (result.slot() >= 0 && result.slot() <= 8 && result.slot() != mc.player.getInventory().getSelectedSlot()) InvUtils.swap(result.slot(), false);
+        Vec3d eye = mc.player.getEyePos(); Vec3d c = hit.getPos();
+        double dx=c.x-eye.x, dy=c.y-eye.y, dz=c.z-eye.z;
+        double yaw = Math.toDegrees(Math.atan2(-dx, dz));
+        double pitch = -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx*dx+dz*dz)));
+        Rotations.rotate(yaw, pitch, 50, () -> {
+            ActionResult a = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
+            if (a.isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
+        });
+        return true;
     }
 
     private void placeTick(WorldSchematic schematicWorld) {
