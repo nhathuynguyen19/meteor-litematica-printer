@@ -96,7 +96,7 @@ public class LitematicaPrinterModule extends Module {
     private final Setting<Integer> delay = sgGeneral.add(new IntSetting.Builder()
         .name("delay")
         .description("Ticks to wait between placement ticks. 0 places every tick.")
-        .defaultValue(5)
+        .defaultValue(10)
         .range(0, 40)
         .sliderMax(20)
         .build()
@@ -126,7 +126,7 @@ public class LitematicaPrinterModule extends Module {
     );
 
     /** Ticks before an attempted position may be attempted again. */
-    private static final int ATTEMPT_COOLDOWN_TICKS = 10;
+    private static final int ATTEMPT_COOLDOWN_TICKS = 20;
     /** How often the auto-route target is rescanned. */
     private static final int ROUTE_RESCAN_TICKS = 10;
     /** Auto-route only scans this far (blocks) around the player. */
@@ -283,8 +283,8 @@ public class LitematicaPrinterModule extends Module {
             yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
         ActionResult action = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
         if (action.isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
-        mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
-            mc.player.getYaw(), mc.player.getPitch(), mc.player.isOnGround(), mc.player.horizontalCollision));
+        // No restore look packet: the next vanilla movement packet carries
+        // the real look again. Halves packet rate (server kick risk).
         InvUtils.swapBack();
         return action.isAccepted();
     }
