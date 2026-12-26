@@ -11,6 +11,7 @@ import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.settings.DoubleSetting;
@@ -104,10 +105,14 @@ public class LitematicaPrinterModule extends Module {
     );
 
 
+    // v0.2.24 (user request 26/12 20:08): no holding Shift any more -
+    // press the module keybind to turn it on and it places; press again
+    // to stop. Renamed from "require-sneak" so an old saved true value
+    // does not keep the Shift gate alive after updating.
     private final Setting<Boolean> requireSneak = sgGeneral.add(new BoolSetting.Builder()
-        .name("require-sneak")
-        .description("Only place blocks while holding Shift (sneak). Turn off to place automatically whenever the module is active.")
-        .defaultValue(true)
+        .name("hold-shift-to-place")
+        .description("Only place blocks while holding Shift (sneak). Off (default): just press the module keybind to start/stop placing.")
+        .defaultValue(false)
         .build()
     );
 
@@ -138,8 +143,10 @@ public class LitematicaPrinterModule extends Module {
     private int hudTotal;
     private int hudMissing;
     private String hudCurrentBlock = "-";
-    /** The exact next block that will be placed when Shift is held. */
+    /** The exact next block that will be placed. */
     private BlockPos nextTarget;
+    /** Missing blocks in range, highlighted purple like the reference video. */
+    private List<BlockPos> highlightBlocks = List.of();
     private long lastPlaceTick = -1000;
     private int hudWrong;
     private int warnCooldown;
@@ -163,6 +170,7 @@ public class LitematicaPrinterModule extends Module {
         nextRouteScanTick = 0;
         routing = false;
         nextTarget = null;
+        highlightBlocks = List.of();
         lastPlaceTick = -1000;
     }
 
@@ -171,6 +179,7 @@ public class LitematicaPrinterModule extends Module {
         stopRouting();
         routeTarget = null;
         nextTarget = null;
+        highlightBlocks = List.of();
     }
 
     @EventHandler
@@ -187,6 +196,8 @@ public class LitematicaPrinterModule extends Module {
         if (schematicWorld == null || !hasEnabledPlacement()) {
             stopRouting();
             routeTarget = null;
+            nextTarget = null;
+            highlightBlocks = List.of();
             warnThrottled("No enabled Litematica placement. Load and enable a schematic placement first.");
             return;
         }
@@ -202,7 +213,7 @@ public class LitematicaPrinterModule extends Module {
         // the old look-packet + 3-tick queue + same-tick slot swap-back
         // sequence was getting the player kicked ("Invalid sequence").
         updateNextTarget(schematicWorld);
-        boolean sneakGateOpen = !requireSneak.get() || mc.player.isSneaking();
+        boolean sneakGateOpen = true; // keybind toggle only, no Shift
         if (sneakGateOpen) placeTick(schematicWorld);
 
         // No auto movement at all (user request): he moves himself.
@@ -215,7 +226,12 @@ public class LitematicaPrinterModule extends Module {
     private void updateNextTarget(WorldSchematic schematicWorld) {
         attemptCooldownUntil.values().removeIf(until -> until <= tick);
         nextTarget = null;
-        for (BlockPos pos : collectCandidates(schematicWorld)) {
+        List<BlockPos> candidates = collectCandidates(schematicWorld);
+        // Purple highlight set (reference video): the missing blocks in
+        // range, capped so a huge schematic cannot flood the renderer.
+        highlightBlocks = candidates.size() > 64
+            ? List.copyOf(candidates.subList(0, 64)) : candidates;
+        for (BlockPos pos : candidates) {
             if (attemptCooldownUntil.containsKey(pos)) continue;
             Item item = schematicWorld.getBlockState(pos).getBlock().asItem();
             if (item == Items.AIR) continue;
@@ -508,6 +524,13 @@ public class LitematicaPrinterModule extends Module {
     private void onRender(Render3DEvent event) {
         // Outline/circle only while the module is active (user request).
         if (!isActive() || mc.player == null) return;
+        // v0.2.24, like the reference video: missing blocks in range are
+        // translucent purple boxes with a purple outline.
+        Color highlightSide = new Color(170, 85, 255, 70);
+        Color highlightLine = new Color(190, 110, 255, 255);
+        for (BlockPos pos : highlightBlocks) {
+            event.renderer.box(pos, highlightSide, highlightLine, ShapeMode.Both, 0);
+        }
         if (nextTarget != null) {
             // Ray from the crosshair centre (eye + look direction) to the
             // exact block that will be placed next, plus its outline.
@@ -524,7 +547,8 @@ public class LitematicaPrinterModule extends Module {
         double cy = mc.player.getY() + 0.05;
         double cz = mc.player.getZ();
         double r = range.get();
-        Color color = new Color(85, 255, 85, 200);
+        // Light-blue reach circle, like the reference video.
+        Color color = new Color(140, 200, 255, 220);
         int segments = 64;
         for (int i = 0; i < segments; i++) {
             double a1 = Math.PI * 2 * i / segments;
@@ -583,7 +607,8 @@ public class LitematicaPrinterModule extends Module {
     private void onRender2D(Render2DEvent event) {
         if (!isActive() || mc.player == null) return;
         String line1 = "Auto Printer: " + hudMissing + "/" + hudTotal + " remaining";
-        String line2 = hudCurrentBlock + " | Shift: " + (mc.player.isSneaking() ? "ON" : "OFF - hold Shift")
+        String line2 = hudCurrentBlock + " | Placing: "
+            + (!requireSneak.get() || mc.player.isSneaking() ? "ON" : "OFF - hold Shift")
             + (nextTarget != null ? " | next " + nextTarget.getX() + "," + nextTarget.getY() + "," + nextTarget.getZ() : " | next -")
             + (hudWrong > 0 ? " | wrong-state " + hudWrong + " - break purple" : "");
         event.drawContext.fill(4, 4, 4 + Math.max(mc.textRenderer.getWidth(line1), mc.textRenderer.getWidth(line2)) + 8, 30, 0x88000000);
