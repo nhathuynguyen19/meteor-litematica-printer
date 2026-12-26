@@ -315,25 +315,13 @@ public class LitematicaPrinterModule extends Module {
         // next TickEvent.Pre, sending the look packet immediately before
         // the interact so no vanilla movement packet can overwrite the
         // server rotation in between (v0.2.12 root-cause fix).
-        // Server-safe real rotation: turn the actual head smoothly toward
-        // the schematic facing, place only once aligned. No spoofed look.
-        float yawDelta = MathHelper.wrapDegrees(yaw - mc.player.getYaw());
-        float pitchDelta = pitch - mc.player.getPitch();
-        if (Math.abs(yawDelta) > 5f || Math.abs(pitchDelta) > 5f) {
-            float newYaw = mc.player.getYaw() + MathHelper.clamp(yawDelta, -8f, 8f);
-            mc.player.setYaw(newYaw);
-            mc.player.setHeadYaw(newYaw);
-            mc.player.setBodyYaw(newYaw);
-            mc.player.setPitch(MathHelper.clamp(mc.player.getPitch() + MathHelper.clamp(pitchDelta, -6f, 6f), -90f, 90f));
-            return false;
-        }
         pendingYaw = yaw;
         pendingPitch = pitch;
         pendingPos = pos;
         pendingHit = hit;
         pendingSlot = result.slot();
         pendingItem = desiredItem;
-        pendingExecuteTick = tick + 1;
+        pendingExecuteTick = tick + 3;
         return true;
     }
 
@@ -357,6 +345,8 @@ public class LitematicaPrinterModule extends Module {
         if (requireSneak.get() && !mc.player.isSneaking()) return;
         WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
         if (schematicWorld == null || !isMissing(schematicWorld, pos)) return;
+        mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
+            yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
         boolean swapped = slot != mc.player.getInventory().getSelectedSlot();
         if (swapped) InvUtils.swap(slot, true);
         if (!mc.player.getMainHandStack().isOf(item)) {
@@ -406,7 +396,7 @@ public class LitematicaPrinterModule extends Module {
             // rotates the head in third person, so place with rotate=false.
             double angleError = 0;
 
-            int effectiveDelay = Math.max(delay.get(), 4);
+            int effectiveDelay = Math.max(delay.get(), 10);
             boolean delayReady = tick % (effectiveDelay + 1) == 0;
             if (!delayReady && aimTicks > 1) {
                 // Still turn smoothly between placement intervals.
