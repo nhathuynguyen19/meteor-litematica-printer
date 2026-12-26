@@ -16,6 +16,9 @@ import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.settings.DoubleSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
+import meteordevelopment.meteorclient.settings.KeybindSetting;
+import meteordevelopment.meteorclient.utils.misc.Keybind;
+import org.lwjgl.glfw.GLFW;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.settings.SettingGroup;
 import io.github.nhathuynguyen19.meteorlitematicaprinter.MeteorLitematicaPrinterAddon;
@@ -116,6 +119,29 @@ public class LitematicaPrinterModule extends Module {
         .build()
     );
 
+    // v0.2.25 (user request 26/12 20:18): two separate buttons.
+    // Button 1 = the module keybind: turns the module on and only SHOWS
+    // all features (reach circle, purple missing blocks, ray, HUD) -
+    // nothing is placed. Button 2 = this key (default B, rebindable in
+    // the module settings): starts/stops actual building.
+    private final Setting<Keybind> startBuildingKey = sgGeneral.add(new KeybindSetting.Builder()
+        .name("start-building-key")
+        .description("Second button: press to start building, press again to stop. The module keybind only shows the preview/features.")
+        .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_B))
+        .action(this::toggleBuilding)
+        .build()
+    );
+
+    // v0.2.25: head stays completely still like the reference video -
+    // no rotation packet is sent when placing. Turn off only if a
+    // server rejects placements without looking at the block.
+    private final Setting<Boolean> keepHeadStill = sgGeneral.add(new BoolSetting.Builder()
+        .name("keep-head-still")
+        .description("Place blocks without moving/rotating your head at all, like the reference video.")
+        .defaultValue(true)
+        .build()
+    );
+
     private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
         .name("debug")
         .description("Print a status line in chat every few seconds: placement, schematic blocks in range, candidates, placed count.")
@@ -154,6 +180,8 @@ public class LitematicaPrinterModule extends Module {
     private BlockPos routeTarget;
     private long nextRouteScanTick;
     private boolean routing;
+    /** False = preview only (button 1); true = building (button 2). */
+    private boolean building;
 
     public LitematicaPrinterModule() {
         super(MeteorLitematicaPrinterAddon.CATEGORY, "litematica-printer",
@@ -169,17 +197,29 @@ public class LitematicaPrinterModule extends Module {
         routeTarget = null;
         nextRouteScanTick = 0;
         routing = false;
+        building = false;
         nextTarget = null;
         highlightBlocks = List.of();
         lastPlaceTick = -1000;
+        info("Preview ON - features shown, not building yet. Press " + startBuildingKey.get() + " to start building.");
     }
 
     @Override
     public void onDeactivate() {
+        building = false;
         stopRouting();
         routeTarget = null;
         nextTarget = null;
         highlightBlocks = List.of();
+    }
+
+    /** Button 2: start/stop building while the preview stays on. */
+    private void toggleBuilding() {
+        if (!isActive()) return;
+        building = !building;
+        info(building
+            ? "Building STARTED - head stays still. Press " + startBuildingKey.get() + " again to stop."
+            : "Building STOPPED - preview still on. Press " + startBuildingKey.get() + " to build again.");
     }
 
     @EventHandler
@@ -212,9 +252,11 @@ public class LitematicaPrinterModule extends Module {
         // rotation handling is paused per user request 26/12 18:15, and
         // the old look-packet + 3-tick queue + same-tick slot swap-back
         // sequence was getting the player kicked ("Invalid sequence").
+        // Preview (button 1) always shows features; placing only runs
+        // after button 2 starts building. No Shift needed either way.
         updateNextTarget(schematicWorld);
-        boolean sneakGateOpen = true; // keybind toggle only, no Shift
-        if (sneakGateOpen) placeTick(schematicWorld);
+        boolean sneakGateOpen = !requireSneak.get() || mc.player.isSneaking();
+        if (building && sneakGateOpen) placeTick(schematicWorld);
 
         // No auto movement at all (user request): he moves himself.
         stopRouting();
@@ -254,8 +296,9 @@ public class LitematicaPrinterModule extends Module {
         if (desiredItem == Items.AIR) return false;
         FindItemResult result = InvUtils.findInHotbar(desiredItem);
         if (!result.found()) return false;
-        // 0.1 method that placed on server: Meteor Rotations + BlockUtils.
-        return BlockUtils.place(pos, result, true, 50);
+        // Head still (default): rotate=false sends no look rotation at
+        // all, so the player's head does not move, like the video.
+        return BlockUtils.place(pos, result, !keepHeadStill.get(), 50);
     }
 
     private void placeTick(WorldSchematic schematicWorld) {
@@ -607,8 +650,9 @@ public class LitematicaPrinterModule extends Module {
     private void onRender2D(Render2DEvent event) {
         if (!isActive() || mc.player == null) return;
         String line1 = "Auto Printer: " + hudMissing + "/" + hudTotal + " remaining";
-        String line2 = hudCurrentBlock + " | Placing: "
-            + (!requireSneak.get() || mc.player.isSneaking() ? "ON" : "OFF - hold Shift")
+        String line2 = hudCurrentBlock + " | "
+            + (building ? "BUILDING (press " + startBuildingKey.get() + " to stop)"
+                        : "PREVIEW only (press " + startBuildingKey.get() + " to build)")
             + (nextTarget != null ? " | next " + nextTarget.getX() + "," + nextTarget.getY() + "," + nextTarget.getZ() : " | next -")
             + (hudWrong > 0 ? " | wrong-state " + hudWrong + " - break purple" : "");
         event.drawContext.fill(4, 4, 4 + Math.max(mc.textRenderer.getWidth(line1), mc.textRenderer.getWidth(line2)) + 8, 30, 0x88000000);
@@ -669,6 +713,6 @@ public class LitematicaPrinterModule extends Module {
         if (routing && routeTarget != null) {
             return placedCount + " -> " + routeTarget.getX() + "," + routeTarget.getY() + "," + routeTarget.getZ();
         }
-        return Integer.toString(placedCount);
+        return (building ? "building " : "preview ") + placedCount;
     }
 }
