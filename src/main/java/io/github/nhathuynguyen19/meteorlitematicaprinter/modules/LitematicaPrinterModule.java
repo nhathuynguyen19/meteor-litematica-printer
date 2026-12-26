@@ -240,13 +240,17 @@ public class LitematicaPrinterModule extends Module {
 
         // Match schematic orientation: for blocks with a facing, aim the
         // look packet so vanilla placement produces the schematic facing.
-        // Observer/dispenser/dropper/piston face toward the placer, so look
-        // opposite the desired facing; stairs and similar face along look.
+        // Dispenser/dropper/piston face toward the placer, so look opposite
+        // the desired facing. Observer is the exception (v0.2.11 fix,
+        // user video 26/12: placed observers showed purple = wrong state):
+        // its facing equals the placer's look direction - the observing
+        // face points away from the placer and the red-dot output toward
+        // them - so look along the desired facing, like stairs.
         BlockState desiredState = schematicWorld.getBlockState(pos);
         if (desiredState.contains(Properties.FACING)) {
             Direction facing = desiredState.get(Properties.FACING);
             String blockName = desiredState.getBlock().getTranslationKey();
-            boolean facesPlacer = blockName.contains("observer") || blockName.contains("dispenser")
+            boolean facesPlacer = blockName.contains("dispenser")
                 || blockName.contains("dropper") || blockName.contains("piston");
             Direction look = facesPlacer ? facing.getOpposite() : facing;
             if (look == Direction.UP) pitch = -90f;
@@ -658,7 +662,7 @@ public class LitematicaPrinterModule extends Module {
     private void onRender2D(Render2DEvent event) {
         if (!isActive() || mc.player == null) return;
         String line1 = "Auto Printer: " + hudMissing + "/" + hudTotal + " remaining";
-        String line2 = hudCurrentBlock;
+        String line2 = hudCurrentBlock + " | Shift: " + (mc.player.isSneaking() ? "ON" : "OFF - hold Shift");
         event.drawContext.fill(4, 4, 4 + Math.max(mc.textRenderer.getWidth(line1), mc.textRenderer.getWidth(line2)) + 8, 30, 0x88000000);
         event.drawContext.drawTextWithShadow(mc.textRenderer, line1, 8, 8, 0xFFFFFFFF);
         event.drawContext.drawTextWithShadow(mc.textRenderer, line2, 8, 19, 0xFF55FF55);
