@@ -85,15 +85,6 @@ public class LitematicaPrinterModule extends Module {
         .build()
     );
 
-    private final Setting<Integer> blocksPerTick = sgGeneral.add(new IntSetting.Builder()
-        .name("blocks-per-tick")
-        .description("Reserved: placement is one smooth-aimed block per delay interval.")
-        .defaultValue(1)
-        .range(1, 8)
-        .sliderMax(8)
-        .build()
-    );
-
     private final Setting<Integer> delay = sgGeneral.add(new IntSetting.Builder()
         .name("delay")
         .description("Ticks to wait between placement ticks. 0 places every tick.")
@@ -103,20 +94,6 @@ public class LitematicaPrinterModule extends Module {
         .build()
     );
 
-    private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
-        .name("rotate")
-        .description("Off (default): head does not turn at all and blocks are placed directly. On: turn smoothly (eased) towards the block before placing, for servers that reject no-look placements.")
-        .defaultValue(false)
-        .build()
-    );
-
-
-    private final Setting<Boolean> showRangeCircle = sgGeneral.add(new BoolSetting.Builder()
-        .name("show-range-circle")
-        .description("Draw a circle around you whose radius equals the placement range.")
-        .defaultValue(true)
-        .build()
-    );
 
     private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
         .name("debug")
@@ -195,6 +172,13 @@ public class LitematicaPrinterModule extends Module {
             stopRouting();
             routeTarget = null;
             warnThrottled("No enabled Litematica placement. Load and enable a schematic placement first.");
+            return;
+        }
+
+        // User request: only start placing while Shift (sneak) is held.
+        if (!mc.player.isSneaking()) {
+            stopRouting();
+            debugTick(schematicWorld);
             return;
         }
 
@@ -426,27 +410,6 @@ public class LitematicaPrinterModule extends Module {
         return bestWithItem != null ? bestWithItem : bestAny;
     }
 
-    /** Circle around the player with radius = placement range. */
-    @EventHandler
-    private void onRender3D(Render3DEvent event) {
-        if (!showRangeCircle.get() || mc.player == null) return;
-        Vec3d center = mc.player.getLerpedPos(event.tickDelta);
-        double y = center.y + 0.05;
-        double r = range.get();
-        Color color = new Color(0, 220, 255, 200);
-        int segments = 72;
-        double prevX = center.x + r;
-        double prevZ = center.z;
-        for (int i = 1; i <= segments; i++) {
-            double angle = 2 * Math.PI * i / segments;
-            double x = center.x + Math.cos(angle) * r;
-            double z = center.z + Math.sin(angle) * r;
-            event.renderer.line(prevX, y, prevZ, x, y, z, color);
-            prevX = x;
-            prevZ = z;
-        }
-    }
-
     private void stopRouting() {
         if (!routing) return;
         routing = false;
@@ -461,7 +424,8 @@ public class LitematicaPrinterModule extends Module {
 
     @EventHandler
     private void onRender(Render3DEvent event) {
-        if (!reachCircle.get() || mc.player == null) return;
+        // Outline/circle only while the module is active (user request).
+        if (!isActive() || !reachCircle.get() || mc.player == null) return;
         double cx = mc.player.getX();
         double cy = mc.player.getY() + 0.05;
         double cz = mc.player.getZ();
