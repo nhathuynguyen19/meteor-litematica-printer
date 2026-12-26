@@ -72,3 +72,78 @@ Litematica 0.26.17, MaLiLib 0.27.21, Fabric Loom 1.13.6.
 ## License
 
 GPL-3.0-or-later, matching Meteor Client. See `LICENSE`.
+
+## Debug log (v0.2.32+)
+
+With `debug` ON, every INFO/WARN/ERROR debug line is saved on the
+tester's machine to `logs/meteor-litematica-printer-debug.log` inside
+the Minecraft folder. The file is **overwritten each time the module
+is turned ON**, so one file = one test run, and each line is flushed
+immediately. The same lines also go to `logs/latest.log`
+(filter: `MeteorLitematicaPrinter`). No player name, server address,
+or account info is logged.
+
+Read it live from a terminal while testing (PowerShell on Windows):
+
+```powershell
+Get-Content "$env:APPDATA\.minecraft\logs\meteor-litematica-printer-debug.log" -Wait -Tail 100
+```
+
+Errors/warnings only, after a test:
+
+```powershell
+Select-String -Path "$env:APPDATA\.minecraft\logs\meteor-litematica-printer-debug.log" -Pattern 'ERROR|WARN|PLACE_BLOCKED|BUILDING_BUT_NOT_PLACING'
+```
+
+If the launcher uses a custom game directory, use that folder instead
+of `$env:APPDATA\.minecraft` — the exact path is printed in the file
+header and in the in-game message when the module is turned on.
+
+## Guided debug testcases (v0.2.37)
+
+One practical testcase per suspected cause. Set `debug-testcase` to the
+number, turn the module off/on, do exactly the one action printed in
+chat, and read `TESTCASE_RESULT` (measured snapshot + verdict) in the
+debug log. Each testcase runs ONE attempt, then auto-stops; no retry
+inside a testcase. `0` = normal building.
+
+| TC | Cause | Quan does |
+|---|---|---|
+| 1 | Manual baseline | Building OFF, place 1 block by hand at the spot |
+| 2 | Look direction | Head turned 90-180° away from pink block, build key once |
+| 3 | Packet order/speed | Face pink block, build key once (single slow attempt) |
+| 4 | Reach / line-of-sight | Stand near max range, face pink block, build key once |
+| 5 | Face / block-state | Support is chest/door/button if possible, no sneak, build key once |
+| 6 | Hotbar desync | Directional block in hotbar, different slot selected, build key once |
+| 7 | Movement | Keep walking, build key once while moving |
+| 8 | Protection/claim | Same spot as TC1, build key once |
+| 9 | Version/protocol | Build key once on server; repeat in singleplayer to compare |
+
+Measured per attempt: head-vs-target yaw/pitch delta, eye-to-hit
+distance, support block + clickable, hit face, slot before/after swap,
+main-hand item/count before/after, horizontal speed, onGround,
+sneaking, delay, ticks since last place, interact tick delta,
+singleplayer vs server, and server confirm/reject outcome.
+
+## No hotbar swap for normal blocks (v0.2.38)
+
+Quan confirmed 26/12 22:31: every placed block appears then disappears
+(server rejects, `placed=0` in his screenshot), and the hotbar must not
+swap items. Hold the correct block first: normal blocks are placed only
+at schematic positions matching the block already in hand, with no slot
+change. Only directional blocks (facing / horizontal-facing / axis,
+e.g. piston, observer) may swap the selected hotbar slot, and then the
+mod waits for a later attempt instead of swapping and placing in the
+same tick. Log events: `HELD_ITEM_MISMATCH_NO_SWAP`,
+`SLOT_SWAP_DIRECTIONAL_WAIT`, `PLACE_ATTEMPT ... directional=...`.
+
+Aim follows the schematic direction (Quan 22:32): the schematic is only
+the model to look at; the real block is placed on the server at the same
+position, of the same type, and with the same direction. For directional
+blocks the mod simulates vanilla `getPlacementState` for each visible
+support face and aim point on it, and only places when the simulated
+facing/horizontal-facing/axis/half equals the schematic state
+(`PLACE_ATTEMPT ... desiredState=... simulatedState=...`). If no aim
+from the current position can produce that direction, it does not place
+the block wrong (`ORIENTATION_NOT_REACHABLE_FROM_HERE`) - move to another
+side and it becomes placeable.

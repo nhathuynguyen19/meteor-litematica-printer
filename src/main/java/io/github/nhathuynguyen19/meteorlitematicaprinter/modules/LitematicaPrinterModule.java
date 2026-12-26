@@ -29,8 +29,11 @@ import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
+import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.item.Item;
+import net.minecraft.item.ItemPlacementContext;
+import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
@@ -42,7 +45,20 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.registry.Registries;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -87,6 +103,27 @@ import java.util.Map;
  * holes and does not scaffold or dig.
  */
 public class LitematicaPrinterModule extends Module {
+    // v0.2.31 (President, 26/12 20:55): screenshots are easy to mix up,
+    // so debug goes to the real log instead. This logger writes to
+    // logs/latest.log (and to the terminal when the game is launched
+    // from one) with INFO/WARN/ERROR levels, filterable by the name
+    // "MeteorLitematicaPrinter". It never logs player name, server
+    // address, account, or anything outside this mod's own state.
+    // v0.2.32 (President, 26/12 21:00): the same debug lines are ALSO
+    // saved to a dedicated file on the tester's machine,
+    // logs/meteor-litematica-printer-debug.log, OVERWRITTEN (truncated)
+    // every time the module is turned ON, i.e. each test run starts a
+    // fresh file. Every line is flushed immediately, so it can be read
+    // live from a terminal while the game runs, e.g. PowerShell:
+    //   Get-Content "$env:APPDATA\.minecraft\logs\meteor-litematica-printer-debug.log" -Wait -Tail 100
+    // (adjust the folder if the launcher uses a custom game directory;
+    // the file header and the in-game message print the exact path).
+    private static final Logger LOG = LoggerFactory.getLogger("MeteorLitematicaPrinter");
+    private static final String DEBUG_LOG_FILE_NAME = "meteor-litematica-printer-debug.log";
+    private static final DateTimeFormatter DEBUG_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+    private BufferedWriter debugFileWriter;
+    private Path debugFilePath;
+
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
     // v0.2.26 (user request 26/12 20:22): the build key is CUSTOMIZABLE,
@@ -139,23 +176,44 @@ public class LitematicaPrinterModule extends Module {
         .build()
     );
 
-    // v0.2.25: head stays completely still like the reference video -
-    // no rotation packet is sent when placing. Turn off only if a
-    // server rejects placements without looking at the block.
+    // v0.2.36 (user request 26/12 22:01): head stays exactly as it is
+    // on screen, but blocks are still placed all around (360 degrees).
+    // The look direction toward the block is sent to the server in the
+    // normal movement packet (Meteor Rotations) and the client camera
+    // is restored immediately, so the server sees the player looking at
+    // the face being clicked while the visible head never moves.
+    // Renamed to v3 so the old saved v2=false does not carry over.
     private final Setting<Boolean> keepHeadStill = sgGeneral.add(new BoolSetting.Builder()
-        .name("keep-head-still-v2")
-        .description("Place blocks without moving/rotating your head. Off by default for server placement.")
-        .defaultValue(false)
+        .name("keep-head-still-v4")
+        .description("Head stays still on screen while placing 360 degrees around you. The server still receives the look direction toward each block.")
+        .defaultValue(true)
         .build()
     );
 
     private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
         .name("debug")
-        .description("Print a status line in chat every few seconds: placement, schematic blocks in range, candidates, placed count.")
+        .description("Save INFO/WARN/ERROR debug lines to logs/meteor-litematica-printer-debug.log (overwritten each time the module is turned on) and to logs/latest.log, plus a chat status line every few seconds.")
         .defaultValue(true)
         .build()
     );
 
+
+    // v0.2.37 (President, 26/12 22:15): one practical testcase per
+    // suspected cause. Quan sets the number, does exactly the one
+    // action printed in chat/log, and the mod measures what happened
+    // (snapshot at attempt + server confirm/reject) and logs a
+    // TESTCASE_RESULT verdict for that cause. 0 = normal building.
+    // 1 manual baseline, 2 look direction, 3 packet order/speed,
+    // 4 reach/line-of-sight, 5 face/block-state, 6 hotbar desync,
+    // 7 movement, 8 protection/claim, 9 version/protocol.
+    private final Setting<Integer> debugTestcase = sgGeneral.add(new IntSetting.Builder()
+        .name("debug-testcase")
+        .description("0=off/normal. 1=manual baseline (place 1 by hand). 2=look direction. 3=packet order/speed. 4=reach/LOS. 5=face/state. 6=hotbar desync. 7=movement. 8=protection/claim. 9=version/protocol. One attempt only, then auto-stop; verdict in debug log TESTCASE_RESULT.")
+        .defaultValue(0)
+        .range(0, 9)
+        .sliderMax(9)
+        .build()
+    );
 
     private final Setting<Boolean> reachCircle = sgGeneral.add(new BoolSetting.Builder()
         .name("reach-circle")
@@ -191,6 +249,35 @@ public class LitematicaPrinterModule extends Module {
     private boolean building;
     /** Previous tick's build-key state, for press edge detection. */
     private boolean buildKeyWasPressed;
+    // v0.2.36: server-confirmation gate. After placing, the SAME block
+    // stays pending and no next block is attempted until the server has
+    // accepted it: the placed block must still be present in the world
+    // CONFIRM_TICKS after the interaction (long enough for a server
+    // rejection/correction packet to remove the client-predicted block).
+    // If it disappears, the same position is retried, never skipped.
+    private static final int CONFIRM_TICKS = 10;
+    private BlockPos pendingPos;
+    private Block pendingBlock;
+    /** Tick the interaction was sent; -1 = waiting to (re)try. */
+    private long pendingPlacedTick = -1;
+    private long pendingRetryTick;
+    private int pendingAttempts;
+    /** True while a Rotations callback for pendingPos is queued. */
+    private boolean rotationQueued;
+    /** v0.2.38: a directional-block slot swap already happened for pendingPos. */
+    private boolean swappedForPending;
+    // v0.2.37 testcase measurement state (one attempt per run).
+    private boolean tcDone;
+    private String tcSnapshot = "";
+    private long tcAttemptTick = -1;
+    private double tcYawDelta;
+    private double tcEyeDistHit;
+    private double tcSpeed;
+    private boolean tcSwapped;
+    private boolean tcSupportClickable;
+    private String tcManualItem = "";
+    private int tcManualCount = -1;
+    private int tcManualSlot = -1;
 
     public LitematicaPrinterModule() {
         super(MeteorLitematicaPrinterAddon.CATEGORY, "litematica-printer",
@@ -213,12 +300,27 @@ public class LitematicaPrinterModule extends Module {
         nextTarget = null;
         highlightBlocks = List.of();
         lastPlaceTick = -1000;
+        clearPending("ACTIVATE");
+        openDebugFile();
+        tcDone = false;
+        tcSnapshot = "";
+        tcManualCount = -1;
+        logInfo("[MLP] INFO event=ACTIVATE state=PREVIEW version=0.2.38 range={} delayTicks={} debug={} holdShiftToPlace={} keepHeadStill={} buildKey={} testcase={}",
+            range.get(), delay.get(), debug.get(), requireSneak.get(), keepHeadStill.get(), startBuildingKey.get(), debugTestcase.get());
+        if (debugTestcase.get() > 0) {
+            logInfo("[MLP] INFO event=TESTCASE_READY tc={} name={} instruction={}", debugTestcase.get(), testcaseName(), testcaseInstruction());
+            info("TESTCASE " + debugTestcase.get() + " " + testcaseName() + ": " + testcaseInstruction());
+        }
+        info("Debug log saved to logs/" + DEBUG_LOG_FILE_NAME + " (overwritten this test). Read it in PowerShell: Get-Content \"$env:APPDATA\\.minecraft\\logs\\" + DEBUG_LOG_FILE_NAME + "\" -Wait -Tail 100");
         info("Preview ON - features shown, not building yet. Press " + startBuildingKey.get()
             + " to start building. Both keys are customizable (not fixed): preview key = module keybind at the top of the module screen, build key = start-building-key, first setting - click it and press any key you want.");
     }
 
     @Override
     public void onDeactivate() {
+        logInfo("[MLP] INFO event=DEACTIVATE placedAttemptsAccepted={} ticks={}", placedCount, tick);
+        clearPending("DEACTIVATE");
+        closeDebugFile();
         building = false;
         buildKeyWasPressed = false;
         stopRouting();
@@ -227,12 +329,197 @@ public class LitematicaPrinterModule extends Module {
         highlightBlocks = List.of();
     }
 
+
+    // --- v0.2.32 dedicated debug file (overwritten each test) ---
+    private void openDebugFile() {
+        closeDebugFile();
+        try {
+            Path logsDir = mc.runDirectory.toPath().resolve("logs");
+            Files.createDirectories(logsDir);
+            debugFilePath = logsDir.resolve(DEBUG_LOG_FILE_NAME);
+            debugFileWriter = Files.newBufferedWriter(debugFilePath, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+            debugFileWriter.write("# MeteorLitematicaPrinter debug log v0.2.38 - overwritten every time the module is turned ON (each test)");
+            debugFileWriter.newLine();
+            debugFileWriter.write("# Started: " + LocalDateTime.now().format(DEBUG_TIME) + "  File: " + debugFilePath.toAbsolutePath());
+            debugFileWriter.newLine();
+            debugFileWriter.write("# Read live in PowerShell: Get-Content \"" + debugFilePath.toAbsolutePath() + "\" -Wait -Tail 100");
+            debugFileWriter.newLine();
+            debugFileWriter.write("# Errors/warnings only: Select-String -Path \"" + debugFilePath.toAbsolutePath() + "\" -Pattern 'ERROR|WARN'");
+            debugFileWriter.newLine();
+            if (!debug.get()) {
+                debugFileWriter.write("# NOTE: debug setting is OFF, so no debug lines will follow. Turn debug ON in the module settings and re-activate.");
+                debugFileWriter.newLine();
+            }
+            debugFileWriter.flush();
+        } catch (IOException | RuntimeException e) {
+            // Never let log-file trouble break the module; latest.log still has the lines.
+            LOG.warn("[MLP] WARN event=DEBUG_FILE_OPEN_FAILED error={}", e.toString());
+            debugFileWriter = null;
+        }
+    }
+
+    private void closeDebugFile() {
+        if (debugFileWriter == null) return;
+        try {
+            debugFileWriter.write("# Ended: " + LocalDateTime.now().format(DEBUG_TIME));
+            debugFileWriter.newLine();
+            debugFileWriter.close();
+        } catch (IOException ignored) {
+        }
+        debugFileWriter = null;
+    }
+
+    private synchronized void writeDebugFile(String level, String message) {
+        if (debugFileWriter == null || !debug.get()) return;
+        try {
+            debugFileWriter.write("[" + LocalDateTime.now().format(DEBUG_TIME) + "] [" + level + "] " + message);
+            debugFileWriter.newLine();
+            debugFileWriter.flush(); // live-readable from terminal; survives a crash
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static String formatDebug(String pattern, Object... args) {
+        StringBuilder out = new StringBuilder();
+        int arg = 0;
+        for (int i = 0; i < pattern.length(); i++) {
+            if (pattern.charAt(i) == '{' && i + 1 < pattern.length() && pattern.charAt(i + 1) == '}' && arg < args.length) {
+                out.append(String.valueOf(args[arg++]));
+                i++;
+            } else {
+                out.append(pattern.charAt(i));
+            }
+        }
+        if (arg < args.length && args[args.length - 1] instanceof Throwable t) {
+            StringWriter sw = new StringWriter();
+            t.printStackTrace(new PrintWriter(sw));
+            out.append(System.lineSeparator()).append(sw);
+        }
+        return out.toString();
+    }
+
+    private void logInfo(String pattern, Object... args) {
+        LOG.info(pattern, args);
+        writeDebugFile("INFO", "{\"bucket100ms\":" + (System.currentTimeMillis()/100*100) + ",\"level\":\"INFO\",\"msg\":\"" + formatDebug(pattern,args).replace("\\","\\\\").replace("\"","\\\"") + "\"}");
+    }
+
+    private void logWarn(String pattern, Object... args) {
+        LOG.warn(pattern, args);
+        writeDebugFile("WARN", formatDebug(pattern, args));
+    }
+
+    private void logError(String pattern, Object... args) {
+        LOG.error(pattern, args);
+        writeDebugFile("ERROR", formatDebug(pattern, args));
+    }
+
+    // --- v0.2.37 guided testcases: one cause, one action, measured ---
+    private String testcaseName() {
+        return switch (debugTestcase.get()) {
+            case 1 -> "MANUAL_BASELINE";
+            case 2 -> "LOOK_DIRECTION";
+            case 3 -> "PACKET_ORDER_SPEED";
+            case 4 -> "REACH_LINE_OF_SIGHT";
+            case 5 -> "FACE_BLOCK_STATE";
+            case 6 -> "HOTBAR_DESYNC";
+            case 7 -> "MOVEMENT";
+            case 8 -> "PROTECTION_CLAIM";
+            case 9 -> "VERSION_PROTOCOL";
+            default -> "OFF";
+        };
+    }
+
+    private String testcaseInstruction() {
+        return switch (debugTestcase.get()) {
+            case 1 -> "Building OFF. Stand still, look at the exact spot, place ONE block BY HAND. Mod only measures.";
+            case 2 -> "Stand still, turn head 90-180 degrees AWAY from the pink block, press build key once. Mod places 1, then stops.";
+            case 3 -> "Stand still facing the pink block, press build key once. Only 1 attempt at the current delay, then stops.";
+            case 4 -> "Stand as FAR as possible while pink block still shows (near max range), face it, press build key once.";
+            case 5 -> "Pink block whose support is a chest/door/button if possible, do NOT sneak, press build key once.";
+            case 6 -> "DIRECTIONAL block (piston/observer) in hotbar but select a DIFFERENT slot first, press build key once (mod swaps slot, waits, then places). Normal blocks never swap: hold the correct block.";
+            case 7 -> "Keep WALKING (do not stop) and press build key once while moving past the pink block.";
+            case 8 -> "Same spot as testcase 1 (manual worked there). Press build key once; if server rejects despite all local checks passing, protection/claim is suspected.";
+            case 9 -> "On this server press build key once facing the pink block. Compare with same action in singleplayer (set testcase 9 again there).";
+            default -> "";
+        };
+    }
+
+    private String testcaseVerdict(boolean confirmed) {
+        int tc = debugTestcase.get();
+        if (confirmed) return "cause ruled OUT under these exact conditions (server accepted the block)";
+        return switch (tc) {
+            case 2 -> Math.abs(tcYawDelta) > 90
+                ? "SUSPECT look-direction/anticheat: rejected with head-to-target yawDelta=" + String.format(java.util.Locale.ROOT, "%.1f", tcYawDelta)
+                : "look-direction UNLIKELY: rejected even with small yawDelta=" + String.format(java.util.Locale.ROOT, "%.1f", tcYawDelta);
+            case 3 -> "SUSPECT packet order/speed or server interaction rules: single slow attempt still rejected; compare delayTicks in snapshot";
+            case 4 -> tcEyeDistHit > 4.3
+                ? "SUSPECT reach: eye-to-hit distance " + String.format(java.util.Locale.ROOT, "%.2f", tcEyeDistHit) + " near/over server reach"
+                : "reach/LOS UNLIKELY: eye-to-hit distance only " + String.format(java.util.Locale.ROOT, "%.2f", tcEyeDistHit) + " with clear ray";
+            case 5 -> tcSupportClickable
+                ? "SUSPECT face/block-state: support block is clickable (chest/door/button type)"
+                : "face/block-state UNLIKELY: normal support face was clicked";
+            case 6 -> tcSwapped
+                ? "SUSPECT hotbar desync: slot was swapped in the same interaction and server rejected"
+                : "hotbar desync UNLIKELY: no slot swap happened and server still rejected";
+            case 7 -> tcSpeed > 0.08
+                ? "SUSPECT movement: rejected while moving, horizontal speed=" + String.format(java.util.Locale.ROOT, "%.3f", tcSpeed)
+                : "movement UNLIKELY: player was nearly still, speed=" + String.format(java.util.Locale.ROOT, "%.3f", tcSpeed);
+            case 8 -> "SUSPECT protection/claim/region: all local checks passed, server still rejected; compare testcase 1 manual at same spot";
+            case 9 -> "INCONCLUSIVE alone: rejected on this server; if testcase 9 confirms in singleplayer but rejects here, suspect server version/protocol/anticheat";
+            default -> "rejected; see snapshot";
+        };
+    }
+
+    /** Logs the measured verdict and stops after exactly one attempt. */
+    private void finishTestcase(boolean confirmed, String outcome) {
+        if (debugTestcase.get() <= 1 || tcDone) return;
+        tcDone = true;
+        logInfo("[MLP] INFO event=TESTCASE_RESULT tc={} name={} outcome={} verdict={} snapshot=[{}]",
+            debugTestcase.get(), testcaseName(), outcome, testcaseVerdict(confirmed), tcSnapshot);
+        info("TESTCASE " + debugTestcase.get() + " " + testcaseName() + " " + outcome + " - " + testcaseVerdict(confirmed)
+            + " | Next: set debug-testcase to " + Math.min(9, debugTestcase.get() + 1) + ", turn module off/on, do that one action. Send the debug log.");
+        building = false;
+    }
+
+    /** TC1: detect Quan placing one block by hand via item-count drop. */
+    private void manualTestcaseTick() {
+        if (debugTestcase.get() != 1 || tcDone || building) return;
+        var stack = mc.player.getMainHandStack();
+        String item = String.valueOf(Registries.ITEM.getId(stack.getItem()));
+        int count = stack.getCount();
+        int slot = mc.player.getInventory().getSelectedSlot();
+        if (tcManualCount >= 0 && item.equals(tcManualItem) && slot == tcManualSlot && count == tcManualCount - 1) {
+            tcDone = true;
+            String pos = "-";
+            if (mc.crosshairTarget instanceof BlockHitResult bhr) pos = String.valueOf(bhr.getBlockPos());
+            logInfo("[MLP] INFO event=TESTCASE_RESULT tc=1 name=MANUAL_BASELINE outcome=MANUAL_PLACED item={} countBefore={} countAfter={} slot={} crosshairBlock={} headYaw={} headPitch={} playerPos={} verdict=server accepts manual placement here; if mod testcase 8 rejects at same spot, protection alone is ruled out",
+                item, tcManualCount, count, slot, pos,
+                String.format(java.util.Locale.ROOT, "%.2f", mc.player.getYaw()),
+                String.format(java.util.Locale.ROOT, "%.2f", mc.player.getPitch()),
+                mc.player.getBlockPos());
+            info("TESTCASE 1 MANUAL_BASELINE done: manual placement measured. Next: set debug-testcase=2, module off/on.");
+        }
+        tcManualItem = item;
+        tcManualCount = count;
+        tcManualSlot = slot;
+    }
+
     /** Button 2: start/stop building while the preview stays on. */
     private void toggleBuilding() {
         if (!isActive()) return;
         building = !building;
+        if (!building) clearPending("BUILD_STOP");
+        if (building && debugTestcase.get() > 0) {
+            tcDone = false;
+            tcSnapshot = "";
+            logInfo("[MLP] INFO event=TESTCASE_START tc={} name={} instruction={}", debugTestcase.get(), testcaseName(), testcaseInstruction());
+            info("TESTCASE " + debugTestcase.get() + " " + testcaseName() + ": " + testcaseInstruction());
+            if (debugTestcase.get() == 1) info("TC1 measures manual placement only - press build key again to stop, then place 1 block by hand.");
+        }
+        logInfo("[MLP] INFO event={} placedAttemptsAccepted={}", building ? "BUILD_START" : "BUILD_STOP", placedCount);
         info(building
-            ? "Building STARTED - head stays still. Press " + startBuildingKey.get() + " again to stop."
+            ? "Building STARTED - head stays still, placing 360, waiting for server to accept each block. Press " + startBuildingKey.get() + " again to stop."
             : "Building STOPPED - preview still on. Press " + startBuildingKey.get() + " to build again.");
     }
 
@@ -280,8 +567,11 @@ public class LitematicaPrinterModule extends Module {
         // Preview (button 1) always shows features; placing only runs
         // after button 2 starts building. No Shift needed either way.
         updateNextTarget(schematicWorld);
+        manualTestcaseTick();
         boolean sneakGateOpen = !requireSneak.get() || mc.player.isSneaking();
-        if (building && sneakGateOpen) placeTick(schematicWorld);
+        if (building) checkPendingConfirmation(schematicWorld);
+        // TC1 is manual-only; other testcases stop after one attempt.
+        if (building && sneakGateOpen && debugTestcase.get() != 1 && !tcDone) placeTick(schematicWorld);
 
         // No auto movement at all (user request): he moves himself.
         stopRouting();
@@ -293,6 +583,13 @@ public class LitematicaPrinterModule extends Module {
     private void updateNextTarget(WorldSchematic schematicWorld) {
         attemptCooldownUntil.values().removeIf(until -> until <= tick);
         nextTarget = null;
+        // v0.2.36: while a block is waiting for server acceptance it
+        // remains the one and only target (pink); never move on early.
+        if (pendingPos != null) {
+            nextTarget = pendingPos;
+            highlightBlocks = List.of(pendingPos);
+            return;
+        }
         List<BlockPos> candidates = collectCandidates(schematicWorld);
         // Purple highlight set (reference video): the missing blocks in
         // range, capped so a huge schematic cannot flood the renderer.
@@ -300,12 +597,42 @@ public class LitematicaPrinterModule extends Module {
             ? List.copyOf(candidates.subList(0, 64)) : candidates;
         for (BlockPos pos : candidates) {
             if (attemptCooldownUntil.containsKey(pos)) continue;
-            Item item = schematicWorld.getBlockState(pos).getBlock().asItem();
-            if (item == Items.AIR) continue;
-            if (!InvUtils.findInHotbar(item).found()) continue;
+            // v0.2.38 (Quan, 26/12 22:29, confirmed 22:31): normal blocks
+            // are NEVER hotbar-swapped - the player holds the correct
+            // block and only matching schematic positions are placed.
+            // Only directional blocks (piston/observer/facing/axis) may
+            // swap the selected hotbar slot.
+            BlockState desiredState = schematicWorld.getBlockState(pos);
+            if (!canPlaceWithHeldOrSwap(desiredState)) continue;
+            // Directional: only target it when an aim from here places it
+            // with exactly the schematic direction (see chooseAim).
+            if ((isDirectional(desiredState) || desiredState.contains(Properties.BLOCK_HALF))
+                && chooseAim(pos, desiredState) == null) continue;
             nextTarget = pos;
             return;
         }
+    }
+
+    /** Directional = schematic state carries facing/horizontal-facing/axis. */
+    private boolean isDirectional(BlockState state) {
+        return state.contains(Properties.FACING)
+            || state.contains(Properties.HORIZONTAL_FACING)
+            || state.contains(Properties.AXIS);
+    }
+
+    /** Hotbar slot 0-8 holding item, or -1. Offhand never counts. */
+    private int hotbarSlotOf(Item item) {
+        for (int i = 0; i <= 8; i++) {
+            if (mc.player.getInventory().getStack(i).isOf(item)) return i;
+        }
+        return -1;
+    }
+
+    private boolean canPlaceWithHeldOrSwap(BlockState desired) {
+        Item item = desired.getBlock().asItem();
+        if (item == Items.AIR) return false;
+        if (isDirectional(desired)) return hotbarSlotOf(item) >= 0;
+        return mc.player.getMainHandStack().isOf(item);
     }
 
     /**
@@ -315,37 +642,268 @@ public class LitematicaPrinterModule extends Module {
      * swing. No look/rotation packet is sent at all.
      */
     private boolean placeDirect(WorldSchematic schematicWorld, BlockPos pos) {
-        if (mc.interactionManager == null) return false;
-        if (!isMissing(schematicWorld, pos)) return false;
-        Item desiredItem = schematicWorld.getBlockState(pos).getBlock().asItem();
-        if (desiredItem == Items.AIR) return false;
-        FindItemResult result = InvUtils.findInHotbar(desiredItem);
-        if (!result.found()) return false;
-        BlockHitResult hit = visiblePlaceHit(pos);
-        if (hit == null) return false;
-        if (result.slot() >= 0 && result.slot() <= 8 && result.slot() != mc.player.getInventory().getSelectedSlot()) InvUtils.swap(result.slot(), false);
-        Vec3d eye = mc.player.getEyePos(); Vec3d c = hit.getPos();
-        double dx=c.x-eye.x, dy=c.y-eye.y, dz=c.z-eye.z;
-        double yaw = Math.toDegrees(Math.atan2(-dx, dz));
-        double pitch = -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx*dx+dz*dz)));
-        Rotations.rotate(yaw, pitch, 50, () -> {
-            ActionResult a = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
-            if (a.isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
-        });
+        BlockState desired = schematicWorld.getBlockState(pos);
+        String blockId = String.valueOf(Registries.BLOCK.getId(desired.getBlock()));
+        if (mc.interactionManager == null) {
+            logWarn("[MLP] WARN event=PLACE_BLOCKED reason=NO_INTERACTION_MANAGER pos={} block={}", pos, blockId);
+            return false;
+        }
+        if (!isMissing(schematicWorld, pos)) {
+            logWarn("[MLP] WARN event=PLACE_BLOCKED reason=NOT_MISSING_ANYMORE pos={} block={} current={}",
+                pos, blockId, Registries.BLOCK.getId(mc.world.getBlockState(pos).getBlock()));
+            return false;
+        }
+        Item desiredItem = desired.getBlock().asItem();
+        if (desiredItem == Items.AIR) {
+            logWarn("[MLP] WARN event=PLACE_BLOCKED reason=NO_ITEM_FORM pos={} block={}", pos, blockId);
+            return false;
+        }
+        boolean directional = isDirectional(desired);
+        int hotbarSlot = hotbarSlotOf(desiredItem);
+        if (!directional && !mc.player.getMainHandStack().isOf(desiredItem)) {
+            // v0.2.38: no hotbar swap for normal blocks. Hold the correct
+            // block first; schematic only decides position + which block.
+            logWarn("[MLP] WARN event=PLACE_BLOCKED reason=HELD_ITEM_MISMATCH_NO_SWAP pos={} block={} item={} mainHand={} hint=hold_correct_block_then_place",
+                pos, blockId, Registries.ITEM.getId(desiredItem),
+                Registries.ITEM.getId(mc.player.getMainHandStack().getItem()));
+            return false;
+        }
+        if (directional && hotbarSlot < 0) {
+            logWarn("[MLP] WARN event=PLACE_BLOCKED reason=ITEM_NOT_IN_HOTBAR pos={} block={} item={}",
+                pos, blockId, Registries.ITEM.getId(desiredItem));
+            return false;
+        }
+        if (directional && hotbarSlot != mc.player.getInventory().getSelectedSlot()) {
+            // Directional blocks may swap, but NEVER swap+place in the
+            // same tick: select the slot now, place on a later attempt
+            // (placeTick delay gate) after the server has the held item.
+            if (!pos.equals(pendingPos)) {
+                pendingPos = pos;
+                pendingBlock = desired.getBlock();
+                pendingAttempts = 0;
+                swappedForPending = false;
+            }
+            int fromSlot = mc.player.getInventory().getSelectedSlot();
+            InvUtils.swap(hotbarSlot, false);
+            swappedForPending = true;
+            pendingPlacedTick = -1;
+            pendingRetryTick = tick + 3;
+            logInfo("[MLP] INFO event=SLOT_SWAP_DIRECTIONAL_WAIT pos={} block={} fromSlot={} toSlot={} mainHandAfter={} hint=placing_on_next_attempt_not_same_tick",
+                pos, blockId, fromSlot, hotbarSlot,
+                Registries.ITEM.getId(mc.player.getMainHandStack().getItem()));
+            return true;
+        }
+        if (!BlockUtils.canPlaceBlock(pos, true, desired.getBlock())) {
+            logWarn("[MLP] WARN event=PLACE_BLOCKED reason=CANNOT_PLACE_ENTITY_OR_STATE pos={} block={} hint=move_away_from_target_block", pos, blockId);
+            return false;
+        }
+        // v0.2.38: aim is chosen so the simulated vanilla placement state
+        // equals the schematic direction; no such aim = do not place wrong.
+        AimChoice aim = chooseAim(pos, desired);
+        if (aim == null) {
+            logWarn("[MLP] WARN event=PLACE_BLOCKED reason=ORIENTATION_NOT_REACHABLE_FROM_HERE pos={} block={} desiredState={} playerPos={} hint=move_to_a_side_where_aim_matches_schematic_direction",
+                pos, blockId, desired, mc.player.getBlockPos());
+            return false;
+        }
+        BlockHitResult hit = aim.hit();
+        int selectedBefore = mc.player.getInventory().getSelectedSlot();
+        // v0.2.36: use Meteor's normalized yaw/pitch (continuous from the
+        // current head yaw). The old raw atan2 yaw could snap ~360 degrees
+        // in one movement packet (e.g. head 170 -> target -170), which
+        // servers/anticheat can reject, so no block was placed on server.
+        double yaw = aim.yaw();
+        double pitch = aim.pitch();
+        logInfo("[MLP] INFO event=PLACE_ATTEMPT pos={} block={} item={} directional={} desiredState={} simulatedState={} hotbarSlot={} selectedSlotBefore={} mainHand={} swappedForPending={} hitNeighbour={} hitFace={} hitPoint={} serverYaw={} serverPitch={} headYaw={} headPitch={} keepHeadStill={} attempt={} playerPos={}",
+            pos, blockId, Registries.ITEM.getId(desiredItem), directional, desired, aim.simulated(), hotbarSlot, selectedBefore,
+            Registries.ITEM.getId(mc.player.getMainHandStack().getItem()), swappedForPending,
+            hit.getBlockPos(), hit.getSide(), hit.getPos(),
+            String.format(java.util.Locale.ROOT, "%.2f", yaw),
+            String.format(java.util.Locale.ROOT, "%.2f", pitch),
+            String.format(java.util.Locale.ROOT, "%.2f", mc.player.getYaw()),
+            String.format(java.util.Locale.ROOT, "%.2f", mc.player.getPitch()),
+            keepHeadStill.get(), pendingAttempts + 1,
+            mc.player.getBlockPos());
+        if (debugTestcase.get() > 1 && !tcDone) {
+            tcAttemptTick = tick;
+            tcYawDelta = MathHelper.wrapDegrees((float) (yaw - mc.player.getYaw()));
+            tcEyeDistHit = mc.player.getEyePos().distanceTo(hit.getPos());
+            Vec3d vel = mc.player.getVelocity();
+            tcSpeed = Math.sqrt(vel.x * vel.x + vel.z * vel.z);
+            tcSwapped = swappedForPending;
+            Block support = mc.world.getBlockState(hit.getBlockPos()).getBlock();
+            tcSupportClickable = BlockUtils.isClickable(support);
+            tcSnapshot = String.format(java.util.Locale.ROOT,
+                "pos=%s block=%s yawDelta=%.1f pitchDelta=%.1f eyeDistHit=%.2f range=%.2f support=%s supportClickable=%s hitFace=%s selectedBefore=%d hotbarSlot=%d swapped=%s mainHandBefore=%s x%d speed=%.3f onGround=%s sneaking=%s delayTicks=%d ticksSinceLastPlace=%d keepHeadStill=%s singleplayer=%s clientMc=1.21.11",
+                pos, blockId, tcYawDelta, pitch - mc.player.getPitch(), tcEyeDistHit, range.get(),
+                Registries.BLOCK.getId(support), tcSupportClickable, hit.getSide(),
+                selectedBefore, hotbarSlot, tcSwapped,
+                Registries.ITEM.getId(mc.player.getMainHandStack().getItem()),
+                mc.player.getMainHandStack().getCount(), tcSpeed,
+                mc.player.isOnGround(), mc.player.isSneaking(),
+                Math.max(delay.get(), 20), tick - lastPlaceTick,
+                keepHeadStill.get(), mc.isInSingleplayer());
+            logInfo("[MLP] INFO event=TESTCASE_SNAPSHOT tc={} name={} {}", debugTestcase.get(), testcaseName(), tcSnapshot);
+        }
+        // This position becomes the pending block: nothing else is
+        // attempted until the server accepts it (see
+        // checkPendingConfirmation). Retries keep the same position.
+        if (!pos.equals(pendingPos)) {
+            pendingPos = pos;
+            pendingBlock = desired.getBlock();
+            pendingAttempts = 0;
+            swappedForPending = false;
+        }
+        pendingPlacedTick = -1;
+        Runnable interact = () -> {
+            rotationQueued = false;
+            if (!building || mc.player == null || mc.world == null) return;
+            AimChoice freshAim = chooseAim(pos, desired);
+            if (freshAim == null) {
+                logWarn("[MLP] WARN event=PLACE_BLOCKED reason=ORIENTATION_NOT_REACHABLE_AT_INTERACT pos={} block={} desiredState={}", pos, blockId, desired);
+                pendingRetryTick = tick + 10;
+                return;
+            }
+            BlockHitResult freshHit = freshAim.hit();
+            // v0.2.38: never swap at interact time. Normal blocks must
+            // already be in hand; directional blocks were swapped on an
+            // earlier attempt and the slot must still be selected.
+            if (!mc.player.getMainHandStack().isOf(desiredItem)) {
+                logWarn("[MLP] WARN event=PLACE_BLOCKED reason=HELD_ITEM_MISMATCH_AT_INTERACT_NO_SWAP pos={} block={} mainHand={} hint=hold_correct_block_then_place",
+                    pos, blockId, Registries.ITEM.getId(mc.player.getMainHandStack().getItem()));
+                pendingRetryTick = tick + 10;
+                return;
+            }
+            pendingAttempts++;
+            try {
+                ActionResult a = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, freshHit);
+                if (a.isAccepted()) {
+                    mc.player.swingHand(Hand.MAIN_HAND);
+                    pendingPlacedTick = tick;
+                    logInfo("[MLP] INFO event=PLACE_SENT_WAITING_SERVER result={} pos={} block={} attempt={} confirmTicks={}",
+                        a, pos, blockId, pendingAttempts, CONFIRM_TICKS);
+                    if (debugTestcase.get() > 1 && !tcDone) {
+                        tcSnapshot += String.format(java.util.Locale.ROOT,
+                            " interactTickDelta=%d selectedAfterSwap=%d mainHandAfter=%s x%d",
+                            tick - tcAttemptTick, mc.player.getInventory().getSelectedSlot(),
+                            Registries.ITEM.getId(mc.player.getMainHandStack().getItem()),
+                            mc.player.getMainHandStack().getCount());
+                        logInfo("[MLP] INFO event=TESTCASE_SENT tc={} {}", debugTestcase.get(), tcSnapshot);
+                    }
+                } else {
+                    pendingRetryTick = tick + 10;
+                    logWarn("[MLP] WARN event=PLACE_RESULT result={} accepted=false pos={} block={} hint=retrying_same_block", a, pos, blockId);
+                    if (debugTestcase.get() > 1 && !tcDone) {
+                        clearPending("TESTCASE_NOT_ACCEPTED");
+                        finishTestcase(false, "CLIENT_NOT_ACCEPTED");
+                    }
+                }
+            } catch (Throwable t) {
+                pendingRetryTick = tick + 10;
+                logError("[MLP] ERROR event=PLACE_EXCEPTION pos={} block={} error={}", pos, blockId, t.toString(), t);
+            }
+        };
+        if (keepHeadStill.get()) {
+            // Head/camera never move on screen: Meteor sends the look
+            // direction in the movement packet, runs the interaction
+            // right after that packet, then restores the client rotation.
+            rotationQueued = true;
+            Rotations.rotate(yaw, pitch, 100, interact);
+        } else {
+            mc.player.setYaw((float) yaw); mc.player.setHeadYaw((float) yaw);
+            mc.player.setBodyYaw((float) yaw); mc.player.setPitch((float) pitch);
+            interact.run();
+        }
         return true;
     }
 
     private void placeTick(WorldSchematic schematicWorld) {
-        if (nextTarget == null) return;
+        if (nextTarget == null || rotationQueued) return;
+        // v0.2.36: a block already sent to the server blocks everything
+        // else until it is confirmed accepted or seen rejected.
+        if (pendingPos != null && pendingPlacedTick >= 0) return;
+        if (pendingPos != null && tick < pendingRetryTick) return;
         // One placement per delay interval, measured between the actual
-        // interactions sent to the server (minimum 10 ticks = 0.5s).
-        int effectiveDelay = Math.max(delay.get(), 4);
+        // interactions sent to the server (minimum 20 ticks = 1s).
+        int effectiveDelay = Math.max(delay.get(), 20);
         if (tick - lastPlaceTick < effectiveDelay) return;
         BlockPos pos = nextTarget;
         lastPlaceTick = tick;
-        attemptCooldownUntil.put(pos, tick + ATTEMPT_COOLDOWN_TICKS);
-        if (placeDirect(schematicWorld, pos)) placedCount++;
-        nextTarget = null;
+        placeDirect(schematicWorld, pos);
+    }
+
+    /**
+     * v0.2.36 server-acceptance gate: the pending block is only done
+     * when it is still present CONFIRM_TICKS after being sent (a server
+     * rejection removes the client-predicted block well within that
+     * window). If it vanished, the same position is retried; the next
+     * block is never attempted before acceptance. The pending block is
+     * only released without acceptance if it can no longer be placed
+     * from here at all (out of reach / item gone / schematic changed).
+     */
+    private void checkPendingConfirmation(WorldSchematic schematicWorld) {
+        if (pendingPos == null) return;
+        if (pendingPlacedTick < 0) {
+            // Waiting to retry: only give up on this block if it can no
+            // longer be placed from here at all.
+            double maxDist = range.get() + 2.0;
+            if (mc.player.getEyePos().squaredDistanceTo(Vec3d.ofCenter(pendingPos)) > maxDist * maxDist
+                || schematicWorld.getBlockState(pendingPos).getBlock() != pendingBlock) {
+                clearPending("NO_LONGER_PLACEABLE_FROM_HERE");
+            }
+            return;
+        }
+        Block current = mc.world.getBlockState(pendingPos).getBlock();
+        if (current == pendingBlock) {
+            if (tick - pendingPlacedTick >= CONFIRM_TICKS) {
+                logInfo("[MLP] INFO event=SERVER_CONFIRMED pos={} block={} attempts={} waitedTicks={}",
+                    pendingPos, Registries.BLOCK.getId(pendingBlock), pendingAttempts, tick - pendingPlacedTick);
+                placedCount++;
+                clearPending("SERVER_CONFIRMED");
+                lastPlaceTick = tick;
+                finishTestcase(true, "SERVER_CONFIRMED");
+            }
+            return;
+        }
+        if (tick - pendingPlacedTick >= 3) {
+            // Predicted block was removed: server did not accept it.
+            logWarn("[MLP] WARN event=SERVER_REJECTED pos={} block={} current={} attempt={} hint=retrying_same_block_before_next",
+                pendingPos, Registries.BLOCK.getId(pendingBlock),
+                Registries.BLOCK.getId(current), pendingAttempts);
+            if (debugTestcase.get() > 1 && !tcDone) {
+                // One measured attempt only: no retry inside a testcase.
+                clearPending("TESTCASE_REJECTED");
+                finishTestcase(false, "SERVER_REJECTED");
+                lastPlaceTick = tick;
+                return;
+            }
+            pendingPlacedTick = -1;
+            pendingRetryTick = tick + 10;
+            lastPlaceTick = tick;
+            if (pendingAttempts >= 5) {
+                // v0.2.36: do not stick forever on one block the server
+                // keeps rejecting (claim/protection/region, entity in the
+                // way, ...). Cool it down, place other blocks meanwhile,
+                // and retry it later. Still never moves on before the
+                // server accepts a normally-placeable block.
+                attemptCooldownUntil.put(pendingPos, tick + 200);
+                logWarn("[MLP] WARN event=PENDING_GIVE_UP_TEMPORARILY pos={} attempts={} cooldownTicks=200 hint=check_claim_protection_or_send_debug_log", pendingPos, pendingAttempts);
+                info("Server rejected the same block 5 times - skipping it for ~10s and placing other blocks. If nothing places on this server, check claim/protection and send logs/" + DEBUG_LOG_FILE_NAME);
+                clearPending("REJECTED_5_TIMES_COOLDOWN");
+            }
+        }
+    }
+
+    private void clearPending(String reason) {
+        if (pendingPos != null) {
+            logInfo("[MLP] INFO event=PENDING_CLEARED reason={} pos={} attempts={}", reason, pendingPos, pendingAttempts);
+        }
+        pendingPos = null;
+        pendingBlock = null;
+        pendingPlacedTick = -1;
+        pendingRetryTick = 0;
+        pendingAttempts = 0;
+        rotationQueued = false;
+        swappedForPending = false;
     }
 
     /**
@@ -401,6 +959,10 @@ public class LitematicaPrinterModule extends Module {
                     double distSq = eye.squaredDistanceTo(Vec3d.ofCenter(pos));
                     if (distSq > rangeSq) continue;
                     if (!isMissing(schematicWorld, pos)) continue;
+                    // v0.2.36: skip positions intersecting an entity (e.g.
+                    // the player's own body) - the server always rejects
+                    // those and the pending gate would stick forever.
+                    if (!BlockUtils.canPlaceBlock(pos, true, schematicWorld.getBlockState(pos).getBlock())) continue;
                     // v0.2.17: in range is not enough - the support face
                     // must be visible/unoccluded from the eyes, otherwise
                     // this position is not placeable from here at all.
@@ -429,18 +991,26 @@ public class LitematicaPrinterModule extends Module {
      * of clicking through blocks just because it is inside the range.
      */
     private BlockHitResult visiblePlaceHit(BlockPos pos) {
+        List<BlockHitResult> hits = visiblePlaceHits(pos);
+        return hits.isEmpty() ? null : hits.get(0);
+    }
+
+    /** All visible support faces for pos, nearest first. */
+    private List<BlockHitResult> visiblePlaceHits(BlockPos pos) {
         Vec3d eye = mc.player.getEyePos();
         double rangeSq = range.get() * range.get();
-        BlockHitResult best = null;
-        double bestDistSq = Double.MAX_VALUE;
+        List<BlockHitResult> hits = new ArrayList<>();
         for (Direction side : Direction.values()) {
             BlockPos neighbour = pos.offset(side);
             BlockState neighbourState = mc.world.getBlockState(neighbour);
             if (neighbourState.isAir() || neighbourState.isReplaceable()) continue;
+            // v0.2.36: clicking a chest/door/button/etc. without sneaking
+            // uses that block instead of placing - skip such support faces.
+            if (!mc.player.isSneaking() && BlockUtils.isClickable(neighbourState.getBlock())) continue;
             Vec3d faceCenter = Vec3d.ofCenter(pos).add(
                 side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
             double distSq = eye.squaredDistanceTo(faceCenter);
-            if (distSq > rangeSq || distSq >= bestDistSq) continue;
+            if (distSq > rangeSq) continue;
             // Extend a hair past the face plane into the neighbour so the
             // ray registers that face; anything occluding it is hit first
             // and fails the exact block/face check below.
@@ -451,10 +1021,117 @@ public class LitematicaPrinterModule extends Module {
                 RaycastContext.FluidHandling.NONE, mc.player));
             if (ray.getType() != HitResult.Type.BLOCK) continue;
             if (!ray.getBlockPos().equals(neighbour)) continue;
-            best = new BlockHitResult(ray.getPos(), side.getOpposite(), neighbour, false);
-            bestDistSq = distSq;
+            if (ray.getSide() != side.getOpposite()) continue;
+            // v0.2.36: keep a reach margin to the actual hit point; a face
+            // centre inside 4.5 can still have its hit point outside the
+            // server's reach check, which silently rejects the placement.
+            double effectiveRange = Math.max(1.0, range.get() - 0.2);
+            if (eye.squaredDistanceTo(ray.getPos()) > effectiveRange * effectiveRange) continue;
+            hits.add(new BlockHitResult(ray.getPos(), side.getOpposite(), neighbour, false));
         }
-        return best;
+        hits.sort(Comparator.comparingDouble(h -> eye.squaredDistanceTo(h.getPos())));
+        return hits;
+    }
+
+    /** Chosen support hit + server aim whose simulated placement matches the schematic. */
+    private record AimChoice(BlockHitResult hit, double yaw, double pitch, BlockState simulated) {}
+
+    /**
+     * v0.2.38 (Quan 22:32): aim according to the block direction shown in
+     * the schematic and place the real block on the server exactly as the
+     * schematic shows - same position, type AND direction. The schematic
+     * is only the model to look at. For directional blocks every visible
+     * support face and several aim points on it are simulated through
+     * vanilla {@code getPlacementState} (observer faces along the look
+     * direction, piston against it, axis follows the clicked face, ...);
+     * only an aim whose simulated facing/horizontal-facing/axis/half
+     * equals the schematic state is used. No matching aim from here =
+     * do not place it wrong; the player moves and it becomes reachable.
+     */
+    private AimChoice chooseAim(BlockPos pos, BlockState desired) {
+        List<BlockHitResult> hits = visiblePlaceHits(pos);
+        if (hits.isEmpty()) return null;
+        if (!isDirectional(desired) && !desired.contains(Properties.BLOCK_HALF)) {
+            BlockHitResult hit = hits.get(0);
+            return new AimChoice(hit, Rotations.getYaw(hit.getPos()), Rotations.getPitch(hit.getPos()), null);
+        }
+        Vec3d eye = mc.player.getEyePos();
+        for (BlockHitResult baseHit : hits) {
+            Direction side = baseHit.getSide();
+            BlockPos neighbour = baseHit.getBlockPos();
+            Vec3d faceCenter = Vec3d.ofCenter(neighbour).add(
+                side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
+            // Tangent axes of this face; aim points across the face change
+            // the quantized look direction / half without leaving the face.
+            Vec3d[] tangents = switch (side.getAxis()) {
+                case X -> new Vec3d[]{new Vec3d(0, 1, 0), new Vec3d(0, 0, 1)};
+                case Y -> new Vec3d[]{new Vec3d(1, 0, 0), new Vec3d(0, 0, 1)};
+                case Z -> new Vec3d[]{new Vec3d(1, 0, 0), new Vec3d(0, 1, 0)};
+            };
+            double[] offsets = {0.0, -0.35, 0.35};
+            for (double o1 : offsets) {
+                for (double o2 : offsets) {
+                    Vec3d point = faceCenter
+                        .add(tangents[0].multiply(o1))
+                        .add(tangents[1].multiply(o2));
+                    // The aim ray must really hit this exact face first.
+                    Vec3d end = point.add(
+                        -side.getOffsetX() * 0.02, -side.getOffsetY() * 0.02, -side.getOffsetZ() * 0.02);
+                    BlockHitResult ray = mc.world.raycast(new RaycastContext(
+                        eye, end, RaycastContext.ShapeType.OUTLINE,
+                        RaycastContext.FluidHandling.NONE, mc.player));
+                    if (ray.getType() != HitResult.Type.BLOCK) continue;
+                    if (!ray.getBlockPos().equals(neighbour) || ray.getSide() != side) continue;
+                    BlockHitResult hit = new BlockHitResult(point, side, neighbour, false);
+                    double yaw = Rotations.getYaw(point);
+                    double pitch = Rotations.getPitch(point);
+                    BlockState simulated = simulatePlacement(desired, hit, yaw, pitch);
+                    if (simulated != null && orientationMatches(desired, simulated)) {
+                        return new AimChoice(hit, yaw, pitch, simulated);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean orientationMatches(BlockState desired, BlockState simulated) {
+        if (desired.contains(Properties.FACING)
+            && (!simulated.contains(Properties.FACING)
+                || desired.get(Properties.FACING) != simulated.get(Properties.FACING))) return false;
+        if (desired.contains(Properties.HORIZONTAL_FACING)
+            && (!simulated.contains(Properties.HORIZONTAL_FACING)
+                || desired.get(Properties.HORIZONTAL_FACING) != simulated.get(Properties.HORIZONTAL_FACING))) return false;
+        if (desired.contains(Properties.AXIS)
+            && (!simulated.contains(Properties.AXIS)
+                || desired.get(Properties.AXIS) != simulated.get(Properties.AXIS))) return false;
+        return !desired.contains(Properties.BLOCK_HALF)
+            || (simulated.contains(Properties.BLOCK_HALF)
+                && desired.get(Properties.BLOCK_HALF) == simulated.get(Properties.BLOCK_HALF));
+    }
+
+    /** Vanilla placement-state simulation at a candidate aim; rotation restored. */
+    private BlockState simulatePlacement(BlockState desired, BlockHitResult hit, double yaw, double pitch) {
+        float oldYaw = mc.player.getYaw();
+        float oldPitch = mc.player.getPitch();
+        float oldHeadYaw = mc.player.getHeadYaw();
+        float oldBodyYaw = mc.player.getBodyYaw();
+        try {
+            mc.player.setYaw((float) yaw);
+            mc.player.setHeadYaw((float) yaw);
+            mc.player.setBodyYaw((float) yaw);
+            mc.player.setPitch((float) pitch);
+            ItemPlacementContext context = new ItemPlacementContext(
+                mc.player, Hand.MAIN_HAND, new ItemStack(desired.getBlock().asItem()), hit);
+            return desired.getBlock().getPlacementState(context);
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            mc.player.setYaw(oldYaw);
+            mc.player.setHeadYaw(oldHeadYaw);
+            mc.player.setBodyYaw(oldBodyYaw);
+            mc.player.setPitch(oldPitch);
+        }
     }
 
     /** Same block type placed, but orientation differs from the schematic (purple overlay). */
@@ -723,6 +1400,20 @@ public class LitematicaPrinterModule extends Module {
             }
         }
         int candidates = collectCandidates(schematicWorld).size();
+        Item mainHand = mc.player.getMainHandStack().getItem();
+        logInfo("[MLP] INFO event=STATUS state={} tick={} playerPos={} schematicInRange={} missingInRange={} candidates={} nextTarget={} placedAttemptsAccepted={} hudRemaining={}/{} wrongState={} selectedSlot={} mainHandItem={} hotbarMissingItem={} range={} delayTicks={} sneaking={} screenOpen={}",
+            building ? "BUILDING" : "PREVIEW", tick, playerPos, schematicBlocks, missing,
+            candidates, nextTarget, placedCount, hudMissing, hudTotal, hudWrong,
+            mc.player.getInventory().getSelectedSlot(), Registries.ITEM.getId(mainHand),
+            firstMissingItem, range.get(), delay.get(), mc.player.isSneaking(),
+            mc.currentScreen != null);
+        if (building && nextTarget == null) {
+            String reason = candidates == 0 && missing > 0
+                ? "NO_CANDIDATE_WITH_VISIBLE_FACE_IN_RANGE"
+                : (firstMissingItem != null ? "ITEM_NOT_IN_HOTBAR" : "NO_PLACEABLE_TARGET");
+            logWarn("[MLP] WARN event=BUILDING_BUT_NOT_PLACING reason={} missingInRange={} candidates={} hotbarMissingItem={} hint=move_closer_or_face_the_schematic_and_keep_needed_block_in_hotbar",
+                reason, missing, candidates, firstMissingItem);
+        }
         info("debug: schematic in range=" + schematicBlocks + ", missing=" + missing
             + ", candidates=" + candidates + ", placed=" + placedCount
             + (firstMissingItem != null ? ", hotbar missing: " + firstMissingItem : ""));
@@ -739,6 +1430,7 @@ public class LitematicaPrinterModule extends Module {
 
     private void warnThrottled(String message) {
         if (warnCooldown > 0) return;
+        logWarn("[MLP] WARN event=WARNING message={}", message);
         warning(message);
         warnCooldown = 100;
     }
