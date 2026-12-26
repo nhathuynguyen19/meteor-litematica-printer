@@ -105,8 +105,8 @@ public class LitematicaPrinterModule extends Module {
 
     private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
         .name("rotate")
-        .description("Turn smoothly (eased, a few degrees per tick) towards the block before placing it, instead of snapping.")
-        .defaultValue(true)
+        .description("Off (default): head does not turn at all and blocks are placed directly. On: turn smoothly (eased) towards the block before placing, for servers that reject no-look placements.")
+        .defaultValue(false)
         .build()
     );
 
@@ -127,7 +127,7 @@ public class LitematicaPrinterModule extends Module {
 
     private final Setting<Boolean> autoRoute = sgGeneral.add(new BoolSetting.Builder()
         .name("auto-route")
-        .description("Walk (normal forward/jump keys, normal speed) toward the nearest unplaced schematic block when none is in reach.")
+        .description("Walk (normal movement keys relative to your facing, head does not turn, normal speed) toward the nearest unplaced schematic block when none is in reach.")
         .defaultValue(true)
         .build()
     );
@@ -238,7 +238,9 @@ public class LitematicaPrinterModule extends Module {
                 aimTicks = 0;
             }
             aimTicks++;
-            double angleError = rotate.get() ? smoothTurnTo(Vec3d.ofCenter(pos)) : 0;
+            // Head/camera never turns (user request): placement rotation is
+            // silent, server-side only, via BlockUtils/Rotations below.
+            double angleError = 0;
 
             boolean delayReady = delay.get() == 0 || tick % (delay.get() + 1) == 0;
             if (!delayReady) return;
@@ -251,7 +253,7 @@ public class LitematicaPrinterModule extends Module {
             // if nothing ends up placed. Cool this position down so a
             // rejected placement cannot starve every other candidate.
             attemptCooldownUntil.put(pos, tick + ATTEMPT_COOLDOWN_TICKS);
-            if (BlockUtils.place(pos, result, false, 50)) {
+            if (BlockUtils.place(pos, result, true, 50)) {
                 placedCount++;
             }
             aimTarget = null;
@@ -264,27 +266,6 @@ public class LitematicaPrinterModule extends Module {
         }
     }
 
-    /**
-     * Eases the player's yaw/pitch toward a point: proportional step
-     * (fast when far off, gentle when nearly there), capped per tick.
-     * Returns the remaining angle error in degrees after this tick's turn.
-     */
-    private double smoothTurnTo(Vec3d target) {
-        double desiredYaw = Rotations.getYaw(target);
-        double desiredPitch = Rotations.getPitch(target);
-        float yawDelta = MathHelper.wrapDegrees((float) (desiredYaw - mc.player.getYaw()));
-        float pitchDelta = (float) (desiredPitch - mc.player.getPitch());
-
-        float yawStep = MathHelper.clamp(yawDelta * 0.4f, -6f, 6f);
-        float pitchStep = MathHelper.clamp(pitchDelta * 0.4f, -4.5f, 4.5f);
-        float newYaw = mc.player.getYaw() + yawStep;
-        mc.player.setYaw(newYaw);
-        mc.player.setHeadYaw(newYaw);
-        mc.player.setBodyYaw(newYaw);
-        mc.player.setPitch(MathHelper.clamp(mc.player.getPitch() + pitchStep, -90f, 90f));
-
-        return Math.max(Math.abs(yawDelta - yawStep), Math.abs(pitchDelta - pitchStep));
-    }
 
     /**
      * Positions near the player where the schematic wants a block and the
@@ -370,16 +351,22 @@ public class LitematicaPrinterModule extends Module {
             return;
         }
 
-        // Steer yaw toward the target (Minecraft yaw: 0 = +Z, 90 = -X),
-        // turning at a bounded rate, then hold the normal forward key.
+        // Walk toward the target WITHOUT turning the head (user request:
+        // head stays still, blocks still get placed). The desired walk
+        // direction is expressed relative to the current facing and mapped
+        // to the normal movement keys, diagonals included.
+        // Minecraft yaw: 0 = +Z, 90 = -X; positive delta = target to the right.
         float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
         float yawDelta = MathHelper.wrapDegrees(desiredYaw - mc.player.getYaw());
-        float newYaw = mc.player.getYaw() + MathHelper.clamp(yawDelta, -2.5f, 2.5f);
-        mc.player.setYaw(newYaw);
-        mc.player.setHeadYaw(newYaw);
+        double rad = Math.toRadians(yawDelta);
+        double forwardComponent = Math.cos(rad);
+        double rightComponent = Math.sin(rad);
 
         routing = true;
-        mc.options.forwardKey.setPressed(Math.abs(yawDelta) < 60f);
+        mc.options.forwardKey.setPressed(forwardComponent > 0.38);
+        mc.options.backKey.setPressed(forwardComponent < -0.38);
+        mc.options.rightKey.setPressed(rightComponent > 0.38);
+        mc.options.leftKey.setPressed(rightComponent < -0.38);
         boolean needJump = mc.player.horizontalCollision
             || (routeTarget.getY() > mc.player.getBlockY() + 1 && horizontalDist < 2.5);
         mc.options.jumpKey.setPressed(needJump && mc.player.isOnGround());
@@ -465,6 +452,9 @@ public class LitematicaPrinterModule extends Module {
         routing = false;
         if (mc.options != null) {
             mc.options.forwardKey.setPressed(false);
+            mc.options.backKey.setPressed(false);
+            mc.options.leftKey.setPressed(false);
+            mc.options.rightKey.setPressed(false);
             mc.options.jumpKey.setPressed(false);
         }
     }
