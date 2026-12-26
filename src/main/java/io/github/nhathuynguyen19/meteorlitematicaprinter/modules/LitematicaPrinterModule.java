@@ -6,7 +6,9 @@ import fi.dy.masa.litematica.schematic.placement.SubRegionPlacement;
 import fi.dy.masa.litematica.selection.Box;
 import fi.dy.masa.litematica.world.SchematicWorldHandler;
 import fi.dy.masa.litematica.world.WorldSchematic;
+import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
+import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.utils.render.color.Color;
@@ -130,6 +132,9 @@ public class LitematicaPrinterModule extends Module {
 
     private long tick;
     private int placedCount;
+    private int hudTotal;
+    private int hudMissing;
+    private String hudCurrentBlock = "-";
     private int warnCooldown;
     private final Map<BlockPos, Long> attemptCooldownUntil = new HashMap<>();
     private BlockPos routeTarget;
@@ -184,6 +189,7 @@ public class LitematicaPrinterModule extends Module {
 
         if (autoRoute.get() && collectCandidates(schematicWorld).isEmpty()) routeTick(schematicWorld);
         else stopRouting();
+        if (tick % 20 == 0) updateHud(schematicWorld);
         debugTick(schematicWorld);
     }
 
@@ -475,6 +481,57 @@ public class LitematicaPrinterModule extends Module {
                 cx + Math.cos(a1) * r, cy, cz + Math.sin(a1) * r,
                 cx + Math.cos(a2) * r, cy, cz + Math.sin(a2) * r, color);
         }
+    }
+
+    private void updateHud(WorldSchematic schematicWorld) {
+        int total = 0;
+        int missing = 0;
+        String current = "-";
+        double bestDistSq = Double.MAX_VALUE;
+        for (SchematicPlacement placement : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements()) {
+            if (!placement.isEnabled()) continue;
+            for (Box box : placement.getSubRegionBoxes(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED).values()) {
+                BlockPos p1 = box.getPos1();
+                BlockPos p2 = box.getPos2();
+                int minX = Math.min(p1.getX(), p2.getX());
+                int maxX = Math.max(p1.getX(), p2.getX());
+                int minY = Math.min(p1.getY(), p2.getY());
+                int maxY = Math.max(p1.getY(), p2.getY());
+                int minZ = Math.min(p1.getZ(), p2.getZ());
+                int maxZ = Math.max(p1.getZ(), p2.getZ());
+                for (int x = minX; x <= maxX; x++) {
+                    for (int y = minY; y <= maxY; y++) {
+                        for (int z = minZ; z <= maxZ; z++) {
+                            BlockPos pos = new BlockPos(x, y, z);
+                            BlockState desired = schematicWorld.getBlockState(pos);
+                            if (desired.isAir()) continue;
+                            total++;
+                            if (isMissing(schematicWorld, pos)) {
+                                missing++;
+                                double distSq = mc.player.squaredDistanceTo(Vec3d.ofCenter(pos));
+                                if (distSq < bestDistSq) {
+                                    bestDistSq = distSq;
+                                    current = desired.getBlock().getName().getString();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hudTotal = total;
+        hudMissing = missing;
+        hudCurrentBlock = current;
+    }
+
+    @EventHandler
+    private void onRender2D(Render2DEvent event) {
+        if (!isActive() || mc.player == null) return;
+        String line1 = "Auto Printer: " + hudMissing + "/" + hudTotal + " remaining";
+        String line2 = hudCurrentBlock;
+        event.drawContext.fill(4, 4, 4 + Math.max(mc.textRenderer.getWidth(line1), mc.textRenderer.getWidth(line2)) + 8, 30, 0x88000000);
+        event.drawContext.drawTextWithShadow(mc.textRenderer, line1, 8, 8, 0xFFFFFFFF);
+        event.drawContext.drawTextWithShadow(mc.textRenderer, line2, 8, 19, 0xFF55FF55);
     }
 
     private void debugTick(WorldSchematic schematicWorld) {
