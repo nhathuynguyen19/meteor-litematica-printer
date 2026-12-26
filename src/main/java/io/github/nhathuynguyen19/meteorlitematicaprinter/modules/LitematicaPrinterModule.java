@@ -238,32 +238,12 @@ public class LitematicaPrinterModule extends Module {
         if (desiredItem == Items.AIR) return false;
         FindItemResult result = InvUtils.findInHotbar(desiredItem);
         if (!result.found()) return false;
-        BlockHitResult hit = visiblePlaceHit(pos);
-        if (hit == null) return false;
-        if (result.slot() >= 0 && result.slot() <= 8
-            && result.slot() != mc.player.getInventory().getSelectedSlot()) {
-            InvUtils.swap(result.slot(), false);
-        }
-        if (!mc.player.getMainHandStack().isOf(desiredItem)) return false;
-        ActionResult action = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
-        if (action.isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
-        return action.isAccepted();
+        // 0.1 method that placed on server: Meteor Rotations + BlockUtils.
+        return BlockUtils.place(pos, result, true, 50);
     }
 
     private void placeTick(WorldSchematic schematicWorld) {
         if (nextTarget == null) return;
-        // Continuous placement like reference: smooth real rotation to target.
-        Vec3d eye = mc.player.getEyePos();
-        Vec3d center = Vec3d.ofCenter(nextTarget);
-        double dx = center.x - eye.x, dy = center.y - eye.y, dz = center.z - eye.z;
-        float targetYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-        float targetPitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx*dx + dz*dz)));
-        float yawDelta = MathHelper.wrapDegrees(targetYaw - mc.player.getYaw());
-        float pitchDelta = targetPitch - mc.player.getPitch();
-        float newYaw = mc.player.getYaw() + MathHelper.clamp(yawDelta, -10f, 10f);
-        mc.player.setYaw(newYaw); mc.player.setHeadYaw(newYaw); mc.player.setBodyYaw(newYaw);
-        mc.player.setPitch(MathHelper.clamp(mc.player.getPitch() + MathHelper.clamp(pitchDelta, -8f, 8f), -90f, 90f));
-        if (Math.abs(yawDelta) > 15f || Math.abs(pitchDelta) > 15f) return;
         // One placement per delay interval, measured between the actual
         // interactions sent to the server (minimum 10 ticks = 0.5s).
         int effectiveDelay = Math.max(delay.get(), 4);
