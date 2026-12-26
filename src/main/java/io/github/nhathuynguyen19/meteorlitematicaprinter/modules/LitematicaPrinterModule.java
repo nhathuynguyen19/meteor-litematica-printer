@@ -222,8 +222,9 @@ public class LitematicaPrinterModule extends Module {
                 aimTicks = 0;
             }
             aimTicks++;
-            // Head/camera never turns (user request): placement rotation is
-            // silent, server-side only, via BlockUtils/Rotations below.
+            // Head/camera never turns (user request): no rotation at all.
+            // Meteor's Rotations temporarily sets player yaw, which visibly
+            // rotates the head in third person, so place with rotate=false.
             double angleError = 0;
 
             boolean delayReady = delay.get() == 0 || tick % (delay.get() + 1) == 0;
@@ -237,7 +238,7 @@ public class LitematicaPrinterModule extends Module {
             // if nothing ends up placed. Cool this position down so a
             // rejected placement cannot starve every other candidate.
             attemptCooldownUntil.put(pos, tick + ATTEMPT_COOLDOWN_TICKS);
-            if (BlockUtils.place(pos, result, true, 50)) {
+            if (BlockUtils.place(pos, result, false, 50)) {
                 placedCount++;
             }
             aimTarget = null;
