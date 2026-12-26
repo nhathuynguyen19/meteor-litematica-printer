@@ -117,12 +117,6 @@ public class LitematicaPrinterModule extends Module {
         .build()
     );
 
-    private final Setting<Boolean> autoRoute = sgGeneral.add(new BoolSetting.Builder()
-        .name("auto-route")
-        .description("Walk (normal movement keys relative to your facing, head does not turn, normal speed) toward the nearest unplaced schematic block when none is in reach.")
-        .defaultValue(false)
-        .build()
-    );
 
     private final Setting<Boolean> reachCircle = sgGeneral.add(new BoolSetting.Builder()
         .name("reach-circle")
@@ -200,8 +194,8 @@ public class LitematicaPrinterModule extends Module {
         boolean sneakGateOpen = !requireSneak.get() || mc.player.isSneaking();
         if (sneakGateOpen) placeTick(schematicWorld);
 
-        if (sneakGateOpen && autoRoute.get() && collectCandidates(schematicWorld).isEmpty()) routeTick(schematicWorld);
-        else stopRouting();
+        // No auto movement at all (user request): he moves himself.
+        stopRouting();
         if (tick % 20 == 0) updateHud(schematicWorld);
         debugTick(schematicWorld);
     }
