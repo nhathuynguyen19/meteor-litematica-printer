@@ -254,7 +254,7 @@ public class LitematicaPrinterModule extends Module {
         if (nextTarget == null) return;
         // One placement per delay interval, measured between the actual
         // interactions sent to the server (minimum 10 ticks = 0.5s).
-        int effectiveDelay = Math.max(delay.get(), 10);
+        int effectiveDelay = Math.max(delay.get(), 20);
         if (tick - lastPlaceTick < effectiveDelay) return;
         BlockPos pos = nextTarget;
         lastPlaceTick = tick;
