@@ -349,8 +349,14 @@ public class LitematicaPrinterModule extends Module {
         BlockHitResult visibleHit = visiblePlaceHit(pos);
         if (visibleHit == null) return;
         hit = visibleHit;
-        mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
-            yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
+        // Only send a look packet when the required facing differs from
+        // the real look; unnecessary look packets risk Invalid sequence.
+        float yawDiff = Math.abs(MathHelper.wrapDegrees(yaw - mc.player.getYaw()));
+        float pitchDiff = Math.abs(pitch - mc.player.getPitch());
+        if (yawDiff > 5f || pitchDiff > 5f) {
+            mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
+                yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
+        }
         boolean swapped = slot != mc.player.getInventory().getSelectedSlot();
         if (swapped) InvUtils.swap(slot, true);
         if (!mc.player.getMainHandStack().isOf(item)) {
