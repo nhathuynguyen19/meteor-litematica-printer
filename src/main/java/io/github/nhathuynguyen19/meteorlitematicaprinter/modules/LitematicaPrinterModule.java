@@ -89,6 +89,21 @@ import java.util.Map;
 public class LitematicaPrinterModule extends Module {
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
+    // v0.2.26 (user request 26/12 20:22): the build key is CUSTOMIZABLE,
+    // not fixed to B. B is only the default. This setting is first in
+    // the list so it is easy to find: click the key box, then press any
+    // key (or mouse button, or key combo) to rebind start/stop building.
+    // Button 1 = the module keybind (also rebindable in the Meteor GUI,
+    // top of this module screen): shows all features/preview only.
+    // Button 2 = this key: starts/stops actual building.
+    private final Setting<Keybind> startBuildingKey = sgGeneral.add(new KeybindSetting.Builder()
+        .name("start-building-key")
+        .description("CUSTOMIZABLE build key - NOT fixed to B. Click this box then press any key/mouse button you want. Phim bat/dung xay: bam vao o nay roi bam phim muon dung, khong co dinh phim B.")
+        .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_B))
+        .action(this::toggleBuilding)
+        .build()
+    );
+
     private final Setting<Double> range = sgGeneral.add(new DoubleSetting.Builder()
         .name("range")
         .description("Maximum distance from the player at which blocks are placed.")
@@ -116,19 +131,6 @@ public class LitematicaPrinterModule extends Module {
         .name("hold-shift-to-place")
         .description("Only place blocks while holding Shift (sneak). Off (default): just press the module keybind to start/stop placing.")
         .defaultValue(false)
-        .build()
-    );
-
-    // v0.2.25 (user request 26/12 20:18): two separate buttons.
-    // Button 1 = the module keybind: turns the module on and only SHOWS
-    // all features (reach circle, purple missing blocks, ray, HUD) -
-    // nothing is placed. Button 2 = this key (default B, rebindable in
-    // the module settings): starts/stops actual building.
-    private final Setting<Keybind> startBuildingKey = sgGeneral.add(new KeybindSetting.Builder()
-        .name("start-building-key")
-        .description("Second button: press to start building, press again to stop. The module keybind only shows the preview/features.")
-        .defaultValue(Keybind.fromKey(GLFW.GLFW_KEY_B))
-        .action(this::toggleBuilding)
         .build()
     );
 
@@ -201,7 +203,8 @@ public class LitematicaPrinterModule extends Module {
         nextTarget = null;
         highlightBlocks = List.of();
         lastPlaceTick = -1000;
-        info("Preview ON - features shown, not building yet. Press " + startBuildingKey.get() + " to start building.");
+        info("Preview ON - features shown, not building yet. Press " + startBuildingKey.get()
+            + " to start building. Both keys are customizable (not fixed): preview key = module keybind at the top of the module screen, build key = start-building-key, first setting - click it and press any key you want.");
     }
 
     @Override
