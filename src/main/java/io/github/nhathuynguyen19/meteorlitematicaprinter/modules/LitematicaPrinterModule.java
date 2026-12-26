@@ -143,9 +143,9 @@ public class LitematicaPrinterModule extends Module {
     // no rotation packet is sent when placing. Turn off only if a
     // server rejects placements without looking at the block.
     private final Setting<Boolean> keepHeadStill = sgGeneral.add(new BoolSetting.Builder()
-        .name("keep-head-still")
-        .description("Place blocks without moving/rotating your head at all, like the reference video.")
-        .defaultValue(true)
+        .name("keep-head-still-v2")
+        .description("Place blocks without moving/rotating your head. Off by default for server placement.")
+        .defaultValue(false)
         .build()
     );
 
