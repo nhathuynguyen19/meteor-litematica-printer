@@ -261,6 +261,31 @@ public class LitematicaPrinterModule extends Module {
                     default -> yaw;
                 };
             }
+        } else if (desiredState.getProperties().stream().anyMatch(prop -> prop.getName().equals("orientation"))) {
+            // Jigsaw-style orientation property, e.g. front_top: first part
+            // is the facing direction.
+            String value = desiredState.getProperties().stream()
+                .filter(prop -> prop.getName().equals("orientation"))
+                .findFirst()
+                .map(prop -> desiredState.get(prop).toString())
+                .orElse("");
+            String front = value.split("_")[0];
+            Direction facing = null;
+            try { facing = Direction.valueOf(front.toUpperCase()); } catch (IllegalArgumentException ignored) {}
+            if (facing != null) {
+                if (facing == Direction.UP) pitch = -90f;
+                else if (facing == Direction.DOWN) pitch = 90f;
+                else {
+                    pitch = 0f;
+                    yaw = switch (facing) {
+                        case SOUTH -> 0f;
+                        case WEST -> 90f;
+                        case NORTH -> 180f;
+                        case EAST -> -90f;
+                        default -> yaw;
+                    };
+                }
+            }
         } else if (desiredState.contains(Properties.HORIZONTAL_FACING)) {
             Direction facing = desiredState.get(Properties.HORIZONTAL_FACING);
             String blockName = desiredState.getBlock().getTranslationKey();
