@@ -252,9 +252,21 @@ public class LitematicaPrinterModule extends Module {
 
     private void placeTick(WorldSchematic schematicWorld) {
         if (nextTarget == null) return;
+        // Continuous placement like reference: smooth real rotation to target.
+        Vec3d eye = mc.player.getEyePos();
+        Vec3d center = Vec3d.ofCenter(nextTarget);
+        double dx = center.x - eye.x, dy = center.y - eye.y, dz = center.z - eye.z;
+        float targetYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float targetPitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx*dx + dz*dz)));
+        float yawDelta = MathHelper.wrapDegrees(targetYaw - mc.player.getYaw());
+        float pitchDelta = targetPitch - mc.player.getPitch();
+        float newYaw = mc.player.getYaw() + MathHelper.clamp(yawDelta, -10f, 10f);
+        mc.player.setYaw(newYaw); mc.player.setHeadYaw(newYaw); mc.player.setBodyYaw(newYaw);
+        mc.player.setPitch(MathHelper.clamp(mc.player.getPitch() + MathHelper.clamp(pitchDelta, -8f, 8f), -90f, 90f));
+        if (Math.abs(yawDelta) > 15f || Math.abs(pitchDelta) > 15f) return;
         // One placement per delay interval, measured between the actual
         // interactions sent to the server (minimum 10 ticks = 0.5s).
-        int effectiveDelay = Math.max(delay.get(), 20);
+        int effectiveDelay = Math.max(delay.get(), 4);
         if (tick - lastPlaceTick < effectiveDelay) return;
         BlockPos pos = nextTarget;
         lastPlaceTick = tick;
