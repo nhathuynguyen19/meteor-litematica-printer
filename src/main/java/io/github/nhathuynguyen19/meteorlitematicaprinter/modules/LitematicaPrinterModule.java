@@ -28,7 +28,6 @@ import meteordevelopment.orbit.EventHandler;
 import net.minecraft.block.BlockState;
 import net.minecraft.item.Item;
 import net.minecraft.item.Items;
-import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
@@ -139,21 +138,15 @@ public class LitematicaPrinterModule extends Module {
     private int hudTotal;
     private int hudMissing;
     private String hudCurrentBlock = "-";
-    private BlockPos pendingPos;
-    private BlockHitResult pendingHit;
-    private int pendingSlot;
-    private Item pendingItem;
-    private long pendingExecuteTick;
-    private float pendingYaw;
-    private float pendingPitch;
+    /** The exact next block that will be placed when Shift is held. */
+    private BlockPos nextTarget;
+    private long lastPlaceTick = -1000;
     private int hudWrong;
     private int warnCooldown;
     private final Map<BlockPos, Long> attemptCooldownUntil = new HashMap<>();
     private BlockPos routeTarget;
     private long nextRouteScanTick;
     private boolean routing;
-    private BlockPos aimTarget;
-    private int aimTicks;
 
     public LitematicaPrinterModule() {
         super(MeteorLitematicaPrinterAddon.CATEGORY, "litematica-printer",
@@ -169,14 +162,15 @@ public class LitematicaPrinterModule extends Module {
         routeTarget = null;
         nextRouteScanTick = 0;
         routing = false;
-        aimTarget = null;
-        aimTicks = 0;
+        nextTarget = null;
+        lastPlaceTick = -1000;
     }
 
     @Override
     public void onDeactivate() {
         stopRouting();
         routeTarget = null;
+        nextTarget = null;
     }
 
     @EventHandler
@@ -201,8 +195,15 @@ public class LitematicaPrinterModule extends Module {
         // reported blocks being placed before Shift was held and not
         // matching the schematic; placing only while sneaking also stops
         // clicks from using interactive neighbour blocks instead of placing.
+        // v0.2.19: always work out the exact next block first (so the
+        // tracer ray can show it), then place that same block directly
+        // while Shift is held. No pending queue, no spoofed look packet:
+        // rotation handling is paused per user request 26/12 18:15, and
+        // the old look-packet + 3-tick queue + same-tick slot swap-back
+        // sequence was getting the player kicked ("Invalid sequence").
+        updateNextTarget(schematicWorld);
         boolean sneakGateOpen = !requireSneak.get() || mc.player.isSneaking();
-        if (sneakGateOpen && pendingPos == null) placeTick(schematicWorld);
+        if (sneakGateOpen) placeTick(schematicWorld);
 
         // No auto movement at all (user request): he moves himself.
         stopRouting();
@@ -210,231 +211,57 @@ public class LitematicaPrinterModule extends Module {
         debugTick(schematicWorld);
     }
 
+    /** Picks the exact next placeable block (visible face + hotbar item). */
+    private void updateNextTarget(WorldSchematic schematicWorld) {
+        attemptCooldownUntil.values().removeIf(until -> until <= tick);
+        nextTarget = null;
+        for (BlockPos pos : collectCandidates(schematicWorld)) {
+            if (attemptCooldownUntil.containsKey(pos)) continue;
+            Item item = schematicWorld.getBlockState(pos).getBlock().asItem();
+            if (item == Items.AIR) continue;
+            if (!InvUtils.findInHotbar(item).found()) continue;
+            nextTarget = pos;
+            return;
+        }
+    }
+
     /**
-     * Places regardless of where the player looks, without turning the
-     * head/camera: sends a look packet toward the block, interacts, then
-     * restores the original look packet. Client yaw/pitch/head/body are
-     * never changed, so nothing visibly rotates.
+     * Places {@link #nextTarget} with one ordinary vanilla interaction,
+     * sent directly while Shift is held: select the hotbar slot if needed
+     * (and leave it selected - no same-tick swap-back), interact once,
+     * swing. No look/rotation packet is sent at all.
      */
-    private boolean placeAnyLook(WorldSchematic schematicWorld, BlockPos pos, FindItemResult result) {
-        // Re-verify against the schematic at click time: the desired block
-        // must still be wanted here and the world position must still be
-        // replaceable, otherwise skip instead of placing off-schematic.
+    private boolean placeDirect(WorldSchematic schematicWorld, BlockPos pos) {
+        if (mc.interactionManager == null) return false;
         if (!isMissing(schematicWorld, pos)) return false;
         Item desiredItem = schematicWorld.getBlockState(pos).getBlock().asItem();
         if (desiredItem == Items.AIR) return false;
-        // v0.2.17 (user request 26/12 18:00): only place where the block
-        // can actually be placed from here. Being inside the range circle
-        // is not enough: the clicked neighbour face must be visible from
-        // the eyes with nothing occluding it. Occluded positions are
-        // skipped until the player moves to where the face is reachable.
+        FindItemResult result = InvUtils.findInHotbar(desiredItem);
+        if (!result.found()) return false;
         BlockHitResult hit = visiblePlaceHit(pos);
         if (hit == null) return false;
-        Vec3d hitPos = hit.getPos();
-
-        Vec3d eye = mc.player.getEyePos();
-        double dx = hitPos.x - eye.x;
-        double dy = hitPos.y - eye.y;
-        double dz = hitPos.z - eye.z;
-        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-        float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
-
-        // Match schematic orientation: for blocks with a facing, aim the
-        // look packet so vanilla placement produces the schematic facing.
-        // Observer/dispenser/dropper/piston face toward the placer, so look
-        // opposite the desired facing; stairs and similar face along look.
-        // (v0.2.11 flipped observer and the user video 26/12 17:37 still
-        // showed purple wrong-state observers, so observer faces the placer
-        // like the others. The real bug was timing, fixed in v0.2.12: the
-        // spoofed look packet was sent at TickEvent.Post and the vanilla
-        // movement packet of the next tick overwrote the server rotation
-        // before the interact, so placement followed the real camera.)
-        BlockState desiredState = schematicWorld.getBlockState(pos);
-        if (desiredState.contains(Properties.FACING)) {
-            Direction facing = desiredState.get(Properties.FACING);
-            String blockName = desiredState.getBlock().getTranslationKey();
-            boolean facesPlacer = blockName.contains("dispenser")
-                || blockName.contains("dropper") || blockName.contains("piston");
-            Direction look = facesPlacer ? facing.getOpposite() : facing;
-            if (look == Direction.UP) pitch = -90f;
-            else if (look == Direction.DOWN) pitch = 90f;
-            else {
-                pitch = 0f;
-                yaw = switch (look) {
-                    case SOUTH -> 0f;
-                    case WEST -> 90f;
-                    case NORTH -> 180f;
-                    case EAST -> -90f;
-                    default -> yaw;
-                };
-            }
-        } else if (desiredState.getProperties().stream().anyMatch(prop -> prop.getName().equals("orientation"))) {
-            // Jigsaw-style orientation property, e.g. front_top: first part
-            // is the facing direction.
-            String value = desiredState.getProperties().stream()
-                .filter(prop -> prop.getName().equals("orientation"))
-                .findFirst()
-                .map(prop -> desiredState.get(prop).toString())
-                .orElse("");
-            String front = value.split("_")[0];
-            Direction facing = null;
-            try { facing = Direction.valueOf(front.toUpperCase()); } catch (IllegalArgumentException ignored) {}
-            if (facing != null) {
-                if (facing == Direction.UP) pitch = -90f;
-                else if (facing == Direction.DOWN) pitch = 90f;
-                else {
-                    pitch = 0f;
-                    yaw = switch (facing) {
-                        case SOUTH -> 0f;
-                        case WEST -> 90f;
-                        case NORTH -> 180f;
-                        case EAST -> -90f;
-                        default -> yaw;
-                    };
-                }
-            }
-        } else if (desiredState.contains(Properties.HORIZONTAL_FACING)) {
-            Direction facing = desiredState.get(Properties.HORIZONTAL_FACING);
-            String blockName = desiredState.getBlock().getTranslationKey();
-            boolean facesPlacer = blockName.contains("dispenser")
-                || blockName.contains("dropper") || blockName.contains("piston")
-                || blockName.contains("furnace") || blockName.contains("chest");
-            Direction look = facesPlacer ? facing.getOpposite() : facing;
-            pitch = 0f;
-            yaw = switch (look) {
-                case SOUTH -> 0f;
-                case WEST -> 90f;
-                case NORTH -> 180f;
-                case EAST -> -90f;
-                default -> yaw;
-            };
+        if (result.slot() >= 0 && result.slot() <= 8
+            && result.slot() != mc.player.getInventory().getSelectedSlot()) {
+            InvUtils.swap(result.slot(), false);
         }
-
-        // Two-phase placement: queue here (TickEvent.Post), execute at the
-        // next TickEvent.Pre, sending the look packet immediately before
-        // the interact so no vanilla movement packet can overwrite the
-        // server rotation in between (v0.2.12 root-cause fix).
-        pendingYaw = yaw;
-        pendingPitch = pitch;
-        pendingPos = pos;
-        pendingHit = hit;
-        pendingSlot = result.slot();
-        pendingItem = desiredItem;
-        pendingExecuteTick = tick + 3;
-        return true;
-    }
-
-    @EventHandler
-    private void onTickPre(TickEvent.Pre event) {
-        if (pendingPos != null && tick >= pendingExecuteTick) executePending();
-    }
-
-    private void executePending() {
-        BlockPos pos = pendingPos;
-        BlockHitResult hit = pendingHit;
-        int slot = pendingSlot;
-        Item item = pendingItem;
-        float yaw = pendingYaw;
-        float pitch = pendingPitch;
-        pendingPos = null;
-        pendingHit = null;
-        pendingItem = null;
-        if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
-        // Cancel if Shift was released or the spot no longer needs the block.
-        if (requireSneak.get() && !mc.player.isSneaking()) return;
-        WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
-        if (schematicWorld == null || !isMissing(schematicWorld, pos)) return;
-        // Re-check visibility at click time: if the face became occluded
-        // (or the player moved) since queueing, do not click through it.
-        BlockHitResult visibleHit = visiblePlaceHit(pos);
-        if (visibleHit == null) return;
-        hit = visibleHit;
-        // Only send a look packet when the required facing differs from
-        // the real look; unnecessary look packets risk Invalid sequence.
-        float yawDiff = Math.abs(MathHelper.wrapDegrees(yaw - mc.player.getYaw()));
-        float pitchDiff = Math.abs(pitch - mc.player.getPitch());
-        if (yawDiff > 5f || pitchDiff > 5f) {
-            mc.player.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(
-                yaw, pitch, mc.player.isOnGround(), mc.player.horizontalCollision));
-        }
-        boolean swapped = slot != mc.player.getInventory().getSelectedSlot();
-        if (swapped) InvUtils.swap(slot, true);
-        if (!mc.player.getMainHandStack().isOf(item)) {
-            if (swapped) InvUtils.swapBack();
-            return;
-        }
+        if (!mc.player.getMainHandStack().isOf(desiredItem)) return false;
         ActionResult action = mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
         if (action.isAccepted()) mc.player.swingHand(Hand.MAIN_HAND);
-        if (swapped) InvUtils.swapBack();
+        return action.isAccepted();
     }
 
     private void placeTick(WorldSchematic schematicWorld) {
-        attemptCooldownUntil.values().removeIf(until -> until <= tick);
-
-        List<BlockPos> candidates = collectCandidates(schematicWorld);
-        boolean missingItem = false;
-
-        for (BlockPos pos : candidates) {
-            if (attemptCooldownUntil.containsKey(pos)) continue;
-
-            BlockState desired = schematicWorld.getBlockState(pos);
-            Item item = desired.getBlock().asItem();
-            if (item == Items.AIR) continue;
-
-            FindItemResult result = InvUtils.findInHotbar(item);
-            if (!result.found()) {
-                // Hotbar only, by user request: no auto-transfer from the
-                // main inventory. Warn (throttled) so it is not silent.
-                missingItem = true;
-                continue;
-            }
-
-            // Smooth aim: ease yaw/pitch toward this block a few degrees
-            // per tick (like a person turning), and only click once we are
-            // roughly facing it. The old code used Meteor's Rotations snap,
-            // which jerked the camera straight to each candidate and spun
-            // wildly between attempts. Placing with rotate=false after our
-            // own eased turn keeps the movement packet rotation honest and
-            // smooth, so servers accept the click.
-            if (!pos.equals(aimTarget)) {
-                aimTarget = pos;
-                aimTicks = 0;
-            }
-            aimTicks++;
-            // Head/camera never turns (user request): no rotation at all.
-            // Meteor's Rotations temporarily sets player yaw, which visibly
-            // rotates the head in third person, so place with rotate=false.
-            double angleError = 0;
-
-            int effectiveDelay = Math.max(delay.get(), 10);
-            boolean delayReady = tick % (effectiveDelay + 1) == 0;
-            if (!delayReady && aimTicks > 1) {
-                // Still turn smoothly between placement intervals.
-                placeAnyLook(schematicWorld, pos, result);
-                return;
-            }
-            // Still turning toward it: wait, unless we have been aiming at
-            // the same block for a while (e.g. the user is fighting the
-            // turn with the mouse) - then place anyway.
-            if (angleError > 10 && aimTicks < 15) return;
-
-            // BlockUtils.place reports success once the click is queued, even
-            // if nothing ends up placed. Cool this position down so a
-            // rejected placement cannot starve every other candidate.
-            if (placeAnyLook(schematicWorld, pos, result)) {
-                attemptCooldownUntil.put(pos, tick + ATTEMPT_COOLDOWN_TICKS);
-                placedCount++;
-            }
-            aimTarget = null;
-            aimTicks = 0;
-            return; // one placement attempt per delay interval
-        }
-
-        if (missingItem) {
-            warnThrottled("Missing blocks in hotbar for the schematic around you. Put the needed blocks on your hotbar.");
-        }
+        if (nextTarget == null) return;
+        // One placement per delay interval, measured between the actual
+        // interactions sent to the server (minimum 10 ticks = 0.5s).
+        int effectiveDelay = Math.max(delay.get(), 10);
+        if (tick - lastPlaceTick < effectiveDelay) return;
+        BlockPos pos = nextTarget;
+        lastPlaceTick = tick;
+        attemptCooldownUntil.put(pos, tick + ATTEMPT_COOLDOWN_TICKS);
+        if (placeDirect(schematicWorld, pos)) placedCount++;
+        nextTarget = null;
     }
-
 
     /**
      * Positions near the player where the schematic wants a block, the
@@ -689,7 +516,19 @@ public class LitematicaPrinterModule extends Module {
     @EventHandler
     private void onRender(Render3DEvent event) {
         // Outline/circle only while the module is active (user request).
-        if (!isActive() || !reachCircle.get() || mc.player == null) return;
+        if (!isActive() || mc.player == null) return;
+        if (nextTarget != null) {
+            // Ray from the crosshair centre (eye + look direction) to the
+            // exact block that will be placed next, plus its outline.
+            Vec3d eye = mc.player.getEyePos();
+            Vec3d start = eye.add(mc.player.getRotationVec(1.0f).multiply(0.35));
+            Vec3d centre = Vec3d.ofCenter(nextTarget);
+            Color ray = new Color(255, 85, 255, 255);
+            event.renderer.line(start.x, start.y, start.z, centre.x, centre.y, centre.z, ray);
+            event.renderer.boxLines(nextTarget.getX(), nextTarget.getY(), nextTarget.getZ(),
+                nextTarget.getX() + 1, nextTarget.getY() + 1, nextTarget.getZ() + 1, ray, 0);
+        }
+        if (!reachCircle.get()) return;
         double cx = mc.player.getX();
         double cy = mc.player.getY() + 0.05;
         double cz = mc.player.getZ();
@@ -754,6 +593,7 @@ public class LitematicaPrinterModule extends Module {
         if (!isActive() || mc.player == null) return;
         String line1 = "Auto Printer: " + hudMissing + "/" + hudTotal + " remaining";
         String line2 = hudCurrentBlock + " | Shift: " + (mc.player.isSneaking() ? "ON" : "OFF - hold Shift")
+            + (nextTarget != null ? " | next " + nextTarget.getX() + "," + nextTarget.getY() + "," + nextTarget.getZ() : " | next -")
             + (hudWrong > 0 ? " | wrong-state " + hudWrong + " - break purple" : "");
         event.drawContext.fill(4, 4, 4 + Math.max(mc.textRenderer.getWidth(line1), mc.textRenderer.getWidth(line2)) + 8, 30, 0x88000000);
         event.drawContext.drawTextWithShadow(mc.textRenderer, line1, 8, 8, 0xFFFFFFFF);
