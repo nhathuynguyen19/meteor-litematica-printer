@@ -366,7 +366,6 @@ public class LitematicaPrinterModule extends Module {
                 RaycastContext.FluidHandling.NONE, mc.player));
             if (ray.getType() != HitResult.Type.BLOCK) continue;
             if (!ray.getBlockPos().equals(neighbour)) continue;
-            if (ray.getSide() != side.getOpposite()) continue;
             best = new BlockHitResult(ray.getPos(), side.getOpposite(), neighbour, false);
             bestDistSq = distSq;
         }
